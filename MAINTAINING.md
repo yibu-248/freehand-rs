@@ -45,18 +45,21 @@ A source checkout does not recreate private provider settings or user sessions.
 
 ## Validation and building
 
-The source-publication pass runs whitespace and formatting checks and scans the
-explicit publication allowlist for accidental credentials and private paths.
-It does not rebuild the Rust dependency graph or call a real model provider.
-Earlier executable validation is separate from this source-backup operation;
-this publication is not a new full test-suite pass or a binary release.
+The explicit publication allowlist is scanned for accidental credentials and
+private paths, and all tracked changes pass whitespace and Rust formatting
+checks. The focused Windows x64 GNU offline release suite passed **11/11 ACP
+tests** using a local fake Responses endpoint; it includes a thought update
+before and after a fake shell tool plus exact preservation of a blank line
+between paragraphs. No real model provider or external network service was
+called. This is not a full crate test suite, a cross-platform validation, or a
+binary release.
 
 The ACP tests in `src/acp.rs` include local fake-provider regressions for model
-selection and native manual compaction. With a working native Rust toolchain,
-run them with isolated HOME/TEMP directories:
+selection, native manual compaction, streamed public reasoning and message text.
+Run them with isolated HOME/TEMP directories:
 
 ```text
-cargo test --locked --bin freehand acp::tests:: -- --test-threads=1
+cargo test --release --locked --bin freehand acp::tests:: -- --test-threads=1
 ```
 
 Reuse an existing trusted toolchain and dependency cache. Build only one target

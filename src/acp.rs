@@ -1710,7 +1710,8 @@ mod tests {
                                 .unwrap_or_else(|| vec![say("script exhausted")]);
                             let mut items = vec![json!({
                                 "type": "reasoning", "id": format!("rs{k}"),
-                                "summary": [], "encrypted_content": format!("enc{k}"),
+                                "summary": [{"type": "summary_text", "text": format!("Synthetic public thought {k}.")}],
+                                "encrypted_content": format!("enc{k}"),
                             })];
                             items.extend(output);
                             let resp = json!({
@@ -1739,6 +1740,20 @@ mod tests {
                                             "type": "response.output_text.delta",
                                             "output_index": i,
                                             "delta": part["text"],
+                                        }));
+                                    }
+                                } else if item["type"] == json!("reasoning") {
+                                    for part in item["summary"].as_array().unwrap() {
+                                        events.push(json!({
+                                            "type": "response.reasoning_summary_text.delta",
+                                            "output_index": i,
+                                            "summary_index": 0,
+                                            "delta": part["text"],
+                                        }));
+                                        events.push(json!({
+                                            "type": "response.reasoning_summary_part.done",
+                                            "output_index": i,
+                                            "summary_index": 0,
                                         }));
                                     }
                                 }
@@ -1967,7 +1982,7 @@ mod tests {
         };
         let srv = FakeResponses::new(vec![
             vec![call("bash", 1, json!({"command": command}))],
-            vec![say("Done ✓")],
+            vec![say("Paragraph one.\n\nParagraph two.")],
             vec![say("Resumed")],
         ]);
         srv.configure();
@@ -1991,7 +2006,23 @@ mod tests {
             .iter()
             .filter_map(|u| u["content"]["text"].as_str())
             .collect();
-        assert!(chunks.contains("Done ✓"), "{chunks}");
+        assert!(
+            chunks.contains("Paragraph one.\n\nParagraph two."),
+            "ACP flattened distinct provider paragraphs: {chunks:?}"
+        );
+        let thoughts: String = peer
+            .updates("agent_thought_chunk")
+            .iter()
+            .filter_map(|u| u["content"]["text"].as_str())
+            .collect();
+        assert!(
+            thoughts.contains("Synthetic public thought 0."),
+            "first model call thought missing: {thoughts:?}"
+        );
+        assert!(
+            thoughts.contains("Synthetic public thought 1."),
+            "post-tool model call thought missing: {thoughts:?}"
+        );
         let starts = peer.updates("tool_call");
         let ends = peer.updates("tool_call_update");
         assert_eq!(starts[0]["kind"], json!("execute"));
