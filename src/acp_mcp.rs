@@ -21,6 +21,9 @@ use serde_json::{json, Map, Value};
 use crate::mcp::{self, McpError, McpResult};
 use crate::session;
 
+#[cfg(windows)]
+mod windows;
+
 pub const MAX_BYTES: usize = 16 * 1024 * 1024;
 pub const MARKER: &str = ".state/acp-mcp.json";
 
@@ -364,6 +367,9 @@ impl Remote {
         let failed = || {
             McpError("Session MCP request failed or disconnected; reconnect the ACP client.".into())
         };
+        #[cfg(windows)]
+        let data = windows::call(socket, &payload, self.timeout + 2.0).map_err(|_| failed())?;
+        #[cfg(not(windows))]
         let data = mcp::sock_call(Path::new(socket), &payload, self.timeout + 2.0)
             .map_err(|_| failed())?;
         data.get("result").cloned().ok_or_else(failed)
@@ -709,7 +715,14 @@ impl Broker {
         directory: &Path,
         specs: Vec<(String, Map<String, Value>)>,
     ) -> Result<Self, BrokerError> {
-        Self::with_worker(directory, specs, worker_command())
+        #[cfg(windows)]
+        {
+            return windows::start(directory, specs, worker_command());
+        }
+        #[cfg(not(windows))]
+        {
+            Self::with_worker(directory, specs, worker_command())
+        }
     }
 
     #[cfg(not(unix))]
