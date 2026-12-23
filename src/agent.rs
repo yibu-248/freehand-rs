@@ -2399,6 +2399,48 @@ fn shell_invocation(cfg: &Map<String, Value>) -> (String, Vec<String>, &'static 
     }
 }
 
+// cmd /S /C parses the remaining command line itself, not CRT argv.
+// Only use raw_arg for the complete shell program, never individual values.
+fn shell_script(command: &mut std::process::Command, args: &[String], script: &str) {
+    command.args(args);
+    #[cfg(windows)]
+    if args == ["/D", "/S", "/C"] {
+        use std::os::windows::process::CommandExt;
+        command.raw_arg(format!("\"{script}\""));
+        return;
+    }
+    command.arg(script);
+}
+
+fn shell_output(bytes: &[u8]) -> String {
+    #[cfg(windows)]
+    if std::str::from_utf8(bytes).is_err() {
+        // Redirected cmd output normally uses the OEM code page. Never
+        // reinterpret valid UTF-8 from modern tools or the command header.
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn MultiByteToWideChar(
+                cp: u32,
+                flags: u32,
+                src: *const u8,
+                len: i32,
+                dst: *mut u16,
+                cap: i32,
+            ) -> i32;
+        }
+        if let Ok(len) = i32::try_from(bytes.len()) {
+            let mut out = vec![0u16; bytes.len()];
+            // SAFETY: both buffers are live for len elements; CP_OEMCP = 1.
+            let n =
+                unsafe { MultiByteToWideChar(1, 0, bytes.as_ptr(), len, out.as_mut_ptr(), len) };
+            if n > 0 {
+                return String::from_utf16_lossy(&out[..n as usize]);
+            }
+        }
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
 impl Agent {
     // ---- config / prompt / transcript files ---------------------------------------------------------------------- //
     pub fn load_config(&mut self) {
@@ -5801,9 +5843,8 @@ impl Agent {
         let stderr = file.try_clone()?;
         let mut command = std::process::Command::new(&shell);
         crate::osutil::no_window(&mut command);
+        shell_script(&mut command, &shell_args, &cmd);
         command
-            .args(&shell_args)
-            .arg(&cmd)
             .current_dir(&cwd)
             .stdin(std::process::Stdio::null())
             .stdout(stdout)
@@ -5943,8 +5984,11 @@ impl Agent {
             hook(&cmd, rc, dur);
         }
         let raw = read_bash_output_capped(&outfile);
-        let full_text = String::from_utf8_lossy(&raw).into_owned();
         let prefix = format!("$ {cmd}\n");
+        let full_text = match raw.strip_prefix(prefix.as_bytes()) {
+            Some(body) => prefix.clone() + &shell_output(body),
+            None => shell_output(&raw),
+        };
         let text = full_text
             .strip_prefix(&prefix)
             .unwrap_or(&full_text)
@@ -9626,6 +9670,24 @@ mod tests {
             ("done".into(), "finished".into())
         );
         assert_eq!(*seen.lock().unwrap(), vec![true, false, true, false]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cmd_preserves_quoted_metacharacters() {
+        let mut command = std::process::Command::new("cmd.exe");
+        shell_script(
+            &mut command,
+            &["/D".into(), "/S".into(), "/C".into()],
+            r#"echo "A&B""#,
+        );
+        let out = command.output().unwrap();
+        assert!(out.status.success());
+        assert_eq!(shell_output(&out.stdout).trim(), r#""A&B""#);
+        assert_eq!(
+            shell_output("\u{4e2d}\u{6587}".as_bytes()),
+            "\u{4e2d}\u{6587}"
+        );
     }
 
     #[test]
