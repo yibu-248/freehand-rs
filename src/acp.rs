@@ -1202,20 +1202,53 @@ impl Server {
             }
             let known = acp_mcp::servers(&session::load_settings(), &directory)
                 .map_err(|_| DispatchError::Other)?;
-            let names: Vec<String> = known
+            let _names: Vec<String> = known
                 .iter()
                 .filter(|(_, spec)| !mcp::truthy(spec.get("_acp_removed")))
                 .map(|(name, _)| name.clone())
                 .collect();
-            ctl.set_mcp_names(names.clone());
+            let native_names = broker.names();
+            let native_broker = Arc::clone(&broker);
+            let handler: agent::NativeMcpHandler = Arc::new(move |method, args| {
+                let server = args
+                    .get("server")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "MCP server is required".to_string())?;
+                match method {
+                    "mcp_tools" => {
+                        let tools = native_broker
+                            .tools(server)
+                            .map_err(|_| "MCP tools/list failed".to_string())?;
+                        serde_json::to_string(&tools)
+                            .map_err(|_| "MCP response encoding failed".to_string())
+                    }
+                    "mcp_call" => {
+                        let tool = args
+                            .get("tool")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| "MCP tool is required".to_string())?;
+                        let arguments = args
+                            .get("arguments")
+                            .and_then(Value::as_object)
+                            .ok_or_else(|| "MCP arguments must be an object".to_string())?;
+                        let result = native_broker
+                            .call(server, tool, arguments)
+                            .map_err(|_| "MCP tool call failed".to_string())?;
+                        let text = mcp::result_text(&result, None);
+                        Ok(text.chars().take(24_000).collect())
+                    }
+                    _ => Err("Unknown native MCP operation".to_string()),
+                }
+            });
+            ctl.set_native_mcp(native_names.clone(), handler);
             if load && !ctl.fresh() {
                 ctl.set_mcp_refresh(format!(
                     "<context>\nMCP connections have been refreshed for this session. \
                      The current server list replaces the earlier list.\n{}\n</context>",
-                    if names.is_empty() {
+                    if native_names.is_empty() {
                         "No MCP servers.".to_string()
                     } else {
-                        mcp::note(&names, &format!("{} mcp", session::own_command()))
+                        mcp::native_note(&native_names)
                     }
                 ));
             }

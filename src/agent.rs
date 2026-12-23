@@ -897,6 +897,38 @@ pub(crate) fn image_part(data: &[u8]) -> Option<Value> {
 
 // ---- transcript helpers ----------------------------------------------------------------------------------------- //
 
+fn native_mcp_tool_specs(servers: &[String]) -> Vec<Value> {
+    let server_schema = json!({"type": "string", "enum": servers});
+    vec![
+        json!({
+            "type": "function",
+            "name": "mcp_tools",
+            "description": "List the tools and input schemas exposed by one connected MCP server. Use this before calling an unfamiliar MCP tool.",
+            "parameters": {
+                "type": "object",
+                "properties": {"server": server_schema},
+                "required": ["server"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "type": "function",
+            "name": "mcp_call",
+            "description": "Call a tool on a connected MCP server. Pass arguments as a structured JSON object; do not invoke MCP through a shell or CLI.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "server": {"type": "string", "enum": servers},
+                    "tool": {"type": "string"},
+                    "arguments": {"type": "object", "additionalProperties": true}
+                },
+                "required": ["server", "tool", "arguments"],
+                "additionalProperties": false
+            }
+        }),
+    ]
+}
+
 pub fn invalid_arguments(name: Option<&str>, args: &Value) -> Option<String> {
     let name = name.unwrap_or("None");
     let Some(args) = args.as_object() else {
@@ -938,6 +970,21 @@ pub fn invalid_arguments(name: Option<&str>, args: &Value) -> Option<String> {
                     "spawn_subagent: model must be a non-empty string; nothing was run".to_string(),
                 );
             }
+        }
+    }
+    if name == "mcp_tools"
+        && !matches!(args.get("server"), Some(Value::String(s)) if !s.trim().is_empty())
+    {
+        return Some("mcp_tools: server must be a non-empty string; nothing was run".into());
+    }
+    if name == "mcp_call" {
+        if !matches!(args.get("server"), Some(Value::String(s)) if !s.trim().is_empty())
+            || !matches!(args.get("tool"), Some(Value::String(s)) if !s.trim().is_empty())
+            || !matches!(args.get("arguments"), Some(Value::Object(_)))
+        {
+            return Some(
+                "mcp_call: server, tool and arguments object are required; nothing was run".into(),
+            );
         }
     }
     if name == "bash" {
@@ -1873,6 +1920,11 @@ pub type PostBashHook = Box<dyn FnMut(&str, i32, f64) + Send + Sync>;
 pub type SendOverride =
     Arc<dyn Fn(&mut Agent, Option<&str>, &str) -> Result<Value, ProviderError> + Send + Sync>;
 
+/// Structured MCP calls supplied by an ACP host. Arguments stay JSON objects; they never pass
+/// through a platform shell's quoting rules.
+pub type NativeMcpHandler =
+    Arc<dyn Fn(&str, &Map<String, Value>) -> Result<String, String> + Send + Sync>;
+
 pub struct Agent {
     pub h: PathBuf,
     pub log_dir: PathBuf,
@@ -1883,6 +1935,9 @@ pub struct Agent {
     pub items: Vec<Value>,
     /// `tool_specs(user)`, refreshed when the user is set; providers read it as a field.
     pub tools: Vec<Value>,
+    /// ACP-provided MCP services exposed through structured provider functions, not bash.
+    pub native_mcp_servers: Vec<String>,
+    pub native_mcp_handler: Option<NativeMcpHandler>,
     pub meta: Map<String, Value>,
     pub transcript_sha: String,
     /// (len, mtime nanos) of transcript.json as last saved/seen: lets the
@@ -1979,6 +2034,8 @@ impl Agent {
             prompt: String::new(),
             items: Vec::new(),
             tools: tool_specs(&user),
+            native_mcp_servers: Vec::new(),
+            native_mcp_handler: None,
             meta: default_meta(),
             transcript_sha: String::new(),
             transcript_stat: None,
@@ -2421,6 +2478,17 @@ impl Agent {
             self.subagent_depth == 0 && self.subagents_enabled(),
             self.interactive,
         );
+        if self.native_mcp_handler.is_some() && !self.native_mcp_servers.is_empty() {
+            self.tools
+                .extend(native_mcp_tool_specs(&self.native_mcp_servers));
+        }
+    }
+
+    /// Install the current ACP session's MCP bridge. Provider arguments remain typed JSON.
+    pub fn set_native_mcp(&mut self, servers: Vec<String>, handler: Option<NativeMcpHandler>) {
+        self.native_mcp_servers = servers;
+        self.native_mcp_handler = handler;
+        self.refresh_tools();
     }
 
     pub fn load_prompt(&mut self) {
@@ -6764,7 +6832,22 @@ impl Agent {
                 let result = match result {
                     Some(result) => result,
                     None => {
-                        if matches!(name.as_deref(), Some("bash" | "spawn_subagent")) {
+                        if matches!(name.as_deref(), Some("mcp_tools" | "mcp_call")) {
+                            let tool = name.clone().unwrap_or_default();
+                            if let Some(handler) = self.native_mcp_handler.clone() {
+                                let args_obj = obj(args.clone());
+                                let error_tool = tool.clone();
+                                match tokio::task::spawn_blocking(move || handler(&tool, &args_obj))
+                                    .await
+                                {
+                                    Ok(Ok(result)) => result,
+                                    Ok(Err(_)) => format!("{error_tool}: MCP request failed"),
+                                    Err(_) => format!("{error_tool}: MCP worker failed"),
+                                }
+                            } else {
+                                format!("{tool}: no MCP server is connected to this session")
+                            }
+                        } else if matches!(name.as_deref(), Some("bash" | "spawn_subagent")) {
                             let tool = name.clone().unwrap_or_default();
                             let args_obj = obj(args.clone());
                             let outcome = if tool == "bash" {

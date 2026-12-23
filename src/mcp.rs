@@ -298,6 +298,19 @@ pub fn note(names: &[String], command: &str) -> String {
     )
 }
 
+/// Context note for ACP sessions whose connected MCP servers are exposed as structured
+/// provider functions. The regular shell-oriented note remains for CLI-only sessions.
+pub fn native_note(names: &[String]) -> String {
+    format!(
+        "<mcp_servers>\nConnected MCP servers are available as structured tools. Use `mcp_tools` to list a server's tools, then `mcp_call` with a JSON arguments object; do not route MCP calls through bash.\n{}\n</mcp_servers>",
+        names
+            .iter()
+            .map(|name| format!("- {name}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    )
+}
+
 /// A tool's result as text: its text parts, and for anything else (an image, a resource)
 /// where it was saved or what it is.
 pub fn result_text(result: &Map<String, Value>, save_dir: Option<&Path>) -> String {

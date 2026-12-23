@@ -799,6 +799,7 @@ struct State {
     fresh: bool,
     mcp_names: Option<Vec<String>>,
     mcp_refresh: Option<String>,
+    mcp_native_tools: bool,
     queued: Vec<String>,
     waiting: Vec<Map<String, Value>>,
     deferred: Vec<(String, Images)>,
@@ -1478,6 +1479,7 @@ impl Controller {
                 fresh,
                 mcp_names: None,
                 mcp_refresh: None,
+                mcp_native_tools: false,
                 queued: Vec::new(),
                 waiting: Vec::new(),
                 deferred: Vec::new(),
@@ -1562,7 +1564,22 @@ impl Controller {
     }
 
     pub fn set_mcp_names(&self, names: Vec<String>) {
-        self.inner.state().mcp_names = Some(names);
+        let mut state = self.inner.state();
+        state.mcp_names = Some(names);
+        state.mcp_native_tools = false;
+    }
+
+    /// Expose ACP-injected MCP servers as structured provider tools for this session.
+    pub fn set_native_mcp(&self, names: Vec<String>, handler: agent::NativeMcpHandler) {
+        let enabled = !names.is_empty();
+        self.inner
+            .agent
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_native_mcp(names.clone(), enabled.then_some(handler));
+        let mut state = self.inner.state();
+        state.mcp_names = Some(names);
+        state.mcp_native_tools = enabled;
     }
 
     pub fn set_mcp_refresh(&self, refresh: String) {
@@ -3656,10 +3673,17 @@ fn turn(inner: &Arc<Inner>, text: &str, images: &[(String, Vec<u8>)]) -> bool {
         if state.fresh {
             let cfg = inner.agent_cfg();
             let trusted = cfg.get("project_instructions") != Some(&Value::Bool(false));
-            text = format!(
-                "{}{text}",
-                session::context_block(&inner.cwd, 40000, trusted, state.mcp_names.as_deref(),)
-            );
+            let names = state.mcp_names.as_deref().unwrap_or_default();
+            let context_names = if state.mcp_native_tools {
+                Some(&[] as &[String])
+            } else {
+                state.mcp_names.as_deref()
+            };
+            let mut context = session::context_block(&inner.cwd, 40000, trusted, context_names);
+            if state.mcp_native_tools {
+                context.push_str(&crate::mcp::native_note(names));
+            }
+            text = format!("{context}{text}");
             state.fresh = false;
         } else if let Some(refresh) = state.mcp_refresh.take() {
             text = format!("{refresh}\n\n{text}");

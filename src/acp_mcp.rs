@@ -725,6 +725,65 @@ impl Broker {
         }
     }
 
+    pub fn names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.inner.slots.keys().cloned().collect();
+        names.sort();
+        names
+    }
+
+    fn slot_request(&self, server: &str, mut message: Map<String, Value>) -> McpResult<Value> {
+        let slot = self
+            .inner
+            .slots
+            .get(server)
+            .cloned()
+            .ok_or_else(|| McpError("Unknown session MCP server.".into()))?;
+        message.insert("name".into(), json!(server));
+        let inner = Arc::clone(&self.inner);
+        let epoch = inner.epoch.load(Ordering::SeqCst);
+        slot.request(&message, &|| {
+            !inner.closed.load(Ordering::SeqCst) && inner.epoch.load(Ordering::SeqCst) == epoch
+        })
+    }
+
+    /// List tools directly from one ACP-injected MCP server, without a shell/CLI hop.
+    pub fn tools(&self, server: &str) -> McpResult<Vec<Map<String, Value>>> {
+        let result = self.slot_request(
+            server,
+            json!({"method": "tools"})
+                .as_object()
+                .cloned()
+                .unwrap_or_default(),
+        )?;
+        match result {
+            Value::Array(rows) => Ok(rows
+                .into_iter()
+                .filter_map(|row| row.as_object().cloned())
+                .collect()),
+            _ => Ok(Vec::new()),
+        }
+    }
+
+    /// Call one ACP-injected MCP tool with structured JSON arguments.
+    pub fn call(
+        &self,
+        server: &str,
+        tool: &str,
+        arguments: &Map<String, Value>,
+    ) -> McpResult<Map<String, Value>> {
+        let result = self.slot_request(
+            server,
+            json!({"method": "call", "tool": tool, "arguments": arguments})
+                .as_object()
+                .cloned()
+                .unwrap_or_default(),
+        )?;
+        match result {
+            Value::Object(result) => Ok(result),
+            _ => Ok(Map::new()),
+        }
+    }
+
     #[cfg(not(unix))]
     fn with_worker(
         directory: &Path,
@@ -1217,6 +1276,13 @@ for line in sys.stdin:
         };
         let b1 = broker_with_fake_worker(&one, spec("one"));
         let b2 = broker_with_fake_worker(&two, spec("two"));
+        assert_eq!(b1.names(), vec!["host"]);
+        assert_eq!(b1.tools("host").unwrap()[0]["name"], json!("echo"));
+        let structured = obj(json!({"text": "逗号, 分号; 引号\\\" 不经过 shell"}));
+        assert_eq!(
+            mcp::result_text(&b1.call("host", "echo", &structured).unwrap(), None),
+            "one"
+        );
         let mut c1 = remote(&one, "host");
         let mut c2 = remote(&two, "host");
         assert_eq!(c1.tools().unwrap()[0]["name"], json!("echo"));
