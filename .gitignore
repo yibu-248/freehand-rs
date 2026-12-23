@@ -6,3 +6,8 @@ desktop/node_modules/
 *.log
 .DS_Store
 /bench/data/
+
+# Machine-local installations, profiles and diagnostic fixtures.
+/bin/
+/.local/
+/.cb-profile/
