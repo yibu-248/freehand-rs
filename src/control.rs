@@ -44,6 +44,7 @@ pub const OUTPUT_MAX: usize = 20000; // characters of a command's output sent to
 pub const TAIL_EVERY_S: f64 = 0.2; // how often a running command's output file is read for the interface
 pub const WATCH_EVERY_S: f64 = 0.5; // how often the journal is looked at for what another Freehand process does
 pub const IMAGES_MAX: usize = attachments::IMAGES_MAX;
+const MANUAL_COMPACTION_KEEP_RECENT_TOKENS: i64 = 2_000;
 
 /// Something the person has to know about before a turn can start; the message is for
 /// them, *detail* (what a tool said) for a bug report.
@@ -792,6 +793,7 @@ pub type Images = Vec<(String, Vec<u8>)>;
 
 struct State {
     busy: bool,
+    compacting: bool,
     stopping: bool,
     closed: bool,
     fresh: bool,
@@ -1470,6 +1472,7 @@ impl Controller {
             self_weak: Mutex::new(None),
             state: Mutex::new(State {
                 busy: false,
+                compacting: false,
                 stopping: false,
                 closed: false,
                 fresh,
@@ -1665,6 +1668,11 @@ impl Controller {
         };
         {
             let mut state = self.inner.state();
+            if state.compacting {
+                return Err(ControlError::new(
+                    "Context compaction is running; send again when it finishes.",
+                ));
+            }
             if state.busy {
                 let parts: Vec<Value> = images
                     .iter()
@@ -1733,6 +1741,119 @@ impl Controller {
             .map_err(|e| ControlError::new(e.to_string()))?;
         *self.worker.lock().unwrap_or_else(|e| e.into_inner()) = Some(worker);
         Ok("started".into())
+    }
+
+    /// Start a forced context compaction without adding a user prompt to the transcript.
+    /// The returned receiver completes after the worker has restored the session to idle.
+    pub fn start_compaction(
+        &self,
+    ) -> Result<std::sync::mpsc::Receiver<Result<bool, ControlError>>, ControlError> {
+        let inner = Arc::clone(&self.inner);
+        if inner.locked_elsewhere() {
+            inner.state().elsewhere = true;
+            return Err(ControlError::new(
+                "The model is working on this session in another Freehand window or terminal.",
+            ));
+        }
+        if let Some(problem) = session::credentials_problem(&inner.agent_cfg())
+            .ok()
+            .flatten()
+        {
+            return Err(ControlError::new(problem));
+        }
+        inner.invalidate_suggestion(true);
+        inner.shared.reset_cancel();
+        {
+            let mut state = inner.state();
+            if state.busy {
+                return Err(ControlError::new("This waits until the model is done."));
+            }
+            state.compacting = true;
+            state.stopping = false;
+            state.busy = true;
+            state.asked_at = now_s();
+        }
+        let (send, receive) = std::sync::mpsc::channel();
+        let worker_inner = Arc::clone(&inner);
+        let worker = match std::thread::Builder::new()
+            .name("freehand-compaction".into())
+            .spawn(move || {
+                let result = {
+                    let mut agent = worker_inner.agent.lock().unwrap_or_else(|e| e.into_inner());
+                    let configured = agent.cfg.get("compaction").and_then(Value::as_object);
+                    let provider = agent
+                        .cfg
+                        .get("provider")
+                        .and_then(Value::as_str)
+                        .unwrap_or("openai-responses");
+                    let model = agent
+                        .cfg
+                        .get("model")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let model_key = format!("{provider}/{model}");
+                    let custom_keep_recent = configured.is_some_and(|settings| {
+                        settings.contains_key("keep_recent_tokens")
+                            || settings
+                                .get("model_overrides")
+                                .and_then(Value::as_object)
+                                .and_then(|overrides| overrides.get(&model_key))
+                                .and_then(Value::as_object)
+                                .is_some_and(|override_| {
+                                    override_.contains_key("keep_recent_tokens")
+                                })
+                    });
+                    let original = if custom_keep_recent {
+                        None
+                    } else {
+                        compaction::settings(&agent.cfg).ok().map(|mut settings| {
+                            settings.insert(
+                                "keep_recent_tokens".into(),
+                                json!(MANUAL_COMPACTION_KEEP_RECENT_TOKENS),
+                            );
+                            agent
+                                .cfg
+                                .insert("compaction".into(), Value::Object(settings))
+                        })
+                    };
+                    let result = worker_inner
+                        .runtime
+                        .block_on(agent.compact_context(true))
+                        .map(|before| before.is_some())
+                        .map_err(|exc| ControlError::new(exc.to_string()));
+                    if let Some(original) = original {
+                        if let Some(original) = original {
+                            agent.cfg.insert("compaction".into(), original);
+                        } else {
+                            agent.cfg.remove("compaction");
+                        }
+                    }
+                    result
+                };
+                let journal_size = worker_inner.journal_size();
+                {
+                    let mut state = worker_inner.state();
+                    state.journal_size = journal_size;
+                    state.busy = false;
+                    state.compacting = false;
+                    state.stopping = false;
+                }
+                worker_inner.emit(obj(json!({
+                    "type": "idle", "state": worker_inner.state_map(),
+                })));
+                let _ = send.send(result);
+            }) {
+            Ok(worker) => worker,
+            Err(exc) => {
+                let mut state = inner.state();
+                state.busy = false;
+                state.compacting = false;
+                state.stopping = false;
+                return Err(ControlError::new(exc.to_string()));
+            }
+        };
+        *self.worker.lock().unwrap_or_else(|e| e.into_inner()) = Some(worker);
+        Ok(receive)
     }
 
     pub fn interrupt(&self) {

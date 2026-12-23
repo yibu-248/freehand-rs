@@ -302,6 +302,14 @@ impl Conversation {
                     "\n\n[Retrying the model request; partial output may repeat.]\n\n",
                 );
             }
+            "compaction_start" => {
+                self.text("agent_message_chunk", "Compacting context...\n");
+            }
+            "compaction" => {
+                if let Some(note) = event.get("note").and_then(Value::as_str) {
+                    self.text("agent_message_chunk", &format!("\n{note}\n"));
+                }
+            }
             "tool_start" => self.start_tool(event),
             "tool_output" => {
                 let output = {
@@ -391,6 +399,9 @@ impl Conversation {
             state.status = "error".into();
             state.not_sent = false;
         }
+        if text.trim() == "/compact" && images.is_empty() {
+            return self.compact_prompt(rid, finish);
+        }
         if let Err(exc) = self.ctl.send(&text, images) {
             self.state.lock().unwrap_or_else(|e| e.into_inner()).active = false;
             // control.ControlError reaches the client as -32000 (Server.receive).
@@ -457,6 +468,79 @@ impl Conversation {
                 }
             })
             .map_err(|e| RpcError::new(-32603, e.to_string()))?;
+        *self.finished.lock().unwrap_or_else(|e| e.into_inner()) = Some(finished);
+        Ok(())
+    }
+
+    fn compact_prompt(
+        self: &Arc<Self>,
+        rid: Value,
+        finish: Arc<dyn Fn(Value, Map<String, Value>) + Send + Sync>,
+    ) -> Result<(), RpcError> {
+        let completed = match self.ctl.start_compaction() {
+            Ok(completed) => completed,
+            Err(exc) => {
+                self.state.lock().unwrap_or_else(|e| e.into_inner()).active = false;
+                return Err(RpcError::new(-32000, exc.message));
+            }
+        };
+        let conv = Arc::clone(self);
+        let finished = match std::thread::Builder::new()
+            .name("freehand-acp-compact".into())
+            .spawn(move || {
+                conv.ctl.join_worker(Duration::from_secs(86400));
+                {
+                    let mut done = conv.cancel_done.lock().unwrap_or_else(|e| e.into_inner());
+                    while !*done {
+                        done = conv
+                            .cancel_cvar
+                            .wait(done)
+                            .unwrap_or_else(|e| e.into_inner());
+                    }
+                }
+                let result = completed.recv().unwrap_or_else(|_| {
+                    Err(control::ControlError::new(
+                        "Compaction worker stopped unexpectedly.",
+                    ))
+                });
+                let reply = {
+                    let mut state = conv.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let reply = if state.cancelled {
+                        obj(json!({"result": {"stopReason": "cancelled"}}))
+                    } else {
+                        match result {
+                            Ok(true) => obj(json!({"result": {"stopReason": "end_turn"}})),
+                            Ok(false) => {
+                                conv.text(
+                                    "agent_message_chunk",
+                                    "No safe older turn was available to summarize; the transcript was left unchanged.\n",
+                                );
+                                obj(json!({"result": {"stopReason": "end_turn"}}))
+                            }
+                            Err(exc) => {
+                                conv.text(
+                                    "agent_message_chunk",
+                                    &format!("Context compaction failed: {}\n", exc.message),
+                                );
+                                obj(json!({"error": {
+                                    "code": -32603,
+                                    "message": "Freehand could not compact this session.",
+                                }}))
+                            }
+                        }
+                    };
+                    state.active = false;
+                    reply
+                };
+                finish(rid, reply);
+            }) {
+            Ok(finished) => finished,
+            Err(exc) => {
+                self.ctl.interrupt();
+                self.state.lock().unwrap_or_else(|e| e.into_inner()).active = false;
+                return Err(RpcError::new(-32603, exc.to_string()));
+            }
+        };
         *self.finished.lock().unwrap_or_else(|e| e.into_inner()) = Some(finished);
         Ok(())
     }
@@ -584,6 +668,138 @@ fn normalize_windows_path(path: PathBuf) -> PathBuf {
         }
     }
     path
+}
+
+/// ACP model IDs can carry an effort suffix, while the session config stores the base ID.
+fn base_model_id(value: &str) -> Option<String> {
+    if value.is_empty() || value.trim() != value || value.chars().any(char::is_control) {
+        return None;
+    }
+    let model = if value.ends_with(']') {
+        value
+            .rsplit_once('[')
+            .map(|(base, _)| base)
+            .unwrap_or(value)
+    } else {
+        value
+    };
+    (!model.is_empty()).then(|| model.to_string())
+}
+
+/// Discover selectable models from this session's configured provider, like ACP clients expect.
+/// A broken or unavailable models endpoint must not prevent the configured model from appearing
+/// or stop a session from opening.
+fn models_for(config: &Map<String, Value>) -> Map<String, Value> {
+    let current = config
+        .get("model")
+        .and_then(Value::as_str)
+        .and_then(base_model_id)
+        .unwrap_or_default();
+    let mut available: Vec<Map<String, Value>> = Vec::new();
+    let mut seen = HashSet::new();
+    let base = config
+        .get("api_base")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let provider = config
+        .get("provider")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .and_then(|name| crate::providers::get_provider(Some(name)).ok());
+    if let (Some(base), Some(provider)) = (base, provider) {
+        if let Some(token) = crate::providers::key_env(config, provider)
+            .and_then(|name| crate::providers::api_key(Some(&name)))
+        {
+            if let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                if let Ok(data) = runtime.block_on(crate::auth::get_json(
+                    &format!("{}/models", base.trim_end_matches('/')),
+                    Some(&token),
+                    5.0,
+                )) {
+                    let rows = data
+                        .get("models")
+                        .and_then(Value::as_array)
+                        .or_else(|| data.get("data").and_then(Value::as_array));
+                    for item in rows.into_iter().flatten().filter_map(Value::as_object) {
+                        if item.get("visibility").is_some_and(|visibility| {
+                            !visibility.is_null() && visibility.as_str() != Some("list")
+                        }) {
+                            continue;
+                        }
+                        let slug = item
+                            .get("slug")
+                            .filter(|value| crate::mcp::truthy(Some(value)))
+                            .or_else(|| item.get("id"))
+                            .and_then(Value::as_str)
+                            .and_then(base_model_id);
+                        let Some(slug) = slug else { continue };
+                        if !seen.insert(slug.clone()) {
+                            continue;
+                        }
+                        let name = item
+                            .get("display_name")
+                            .and_then(Value::as_str)
+                            .filter(|value| !value.is_empty())
+                            .or_else(|| {
+                                item.get("name")
+                                    .and_then(Value::as_str)
+                                    .filter(|value| !value.is_empty())
+                            })
+                            .unwrap_or(&slug);
+                        if name.contains("【隐藏】") {
+                            seen.remove(&slug);
+                            continue;
+                        }
+                        available.push(obj(json!({
+                            "modelId": slug, "name": name, "description": slug,
+                        })));
+                    }
+                }
+            }
+        }
+    }
+    if !current.is_empty() && seen.insert(current.clone()) {
+        available.insert(
+            0,
+            obj(json!({
+                "modelId": current, "name": current, "description": current,
+            })),
+        );
+    }
+    let options: Vec<Value> = available
+        .iter()
+        .map(|item| {
+            json!({
+                "value": item.get("modelId"),
+                "name": item.get("name"),
+                "description": item.get("description"),
+            })
+        })
+        .collect();
+    let models = json!({
+        "availableModels": available,
+        "currentModelId": current,
+    });
+    obj(json!({
+        "models": models,
+        "configOptions": if current.is_empty() {
+            json!([])
+        } else {
+            json!([{
+                "id": "model",
+                "name": "Model",
+                "description": "Choose the model used for this session.",
+                "category": "model",
+                "type": "select",
+                "currentValue": current,
+                "options": options,
+            }])
+        },
+    }))
 }
 
 fn canonicalize_path(path: &Path) -> PathBuf {
@@ -776,6 +992,61 @@ impl Server {
         if method == "session/new" || method == "session/load" {
             return self.open(params, method == "session/load");
         }
+        if method == "session/set_model" || method == "session/set_config_option" {
+            let sid = string(params, "sessionId")?;
+            let conv = self
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .sessions
+                .get(&sid)
+                .cloned()
+                .ok_or_else(|| {
+                    RpcError::new(
+                        -32602,
+                        "Unknown sessionId; create or load the session first.",
+                    )
+                })?;
+            let selected = if method == "session/set_model" {
+                params
+                    .get("modelId")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty())
+                    .or_else(|| params.get("model").and_then(Value::as_str))
+            } else {
+                let option = params
+                    .get("configId")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty())
+                    .or_else(|| params.get("id").and_then(Value::as_str));
+                if option != Some("model") {
+                    return Err(RpcError::new(-32602, "Unknown configuration option.").into());
+                }
+                params.get("value").and_then(Value::as_str)
+            }
+            .and_then(base_model_id)
+            .ok_or_else(|| RpcError::new(-32602, "A valid model id is required."))?;
+            if conv.active() || conv.ctl.busy() || conv.ctl.locked_elsewhere() {
+                return Err(
+                    RpcError::new(-32000, "Cannot switch models during an active turn.").into(),
+                );
+            }
+            // Explicit ACP clients may supply a model that the optional discovery endpoint omits.
+            conv.ctl
+                .configure("model", json!(selected))
+                .map_err(|exc| RpcError::new(-32000, exc.message))?;
+            let result = models_for(&conv.ctl.agent_cfg());
+            if let Some(options) = result.get("configOptions") {
+                conv.update(obj(json!({
+                    "sessionUpdate": "config_option_update",
+                    "configOptions": options,
+                })));
+            }
+            return Ok(obj(json!({
+                "models": result.get("models"),
+                "configOptions": result.get("configOptions"),
+            })));
+        }
         if method != "session/prompt" && method != "session/cancel" {
             return Err(RpcError::new(-32601, "Method not found").into());
         }
@@ -893,7 +1164,22 @@ impl Server {
             }
             directory
         } else {
-            session::create(Some(&cwd), true, Some(&self.overrides), true, None, false)
+            let mut overrides = self.overrides.clone();
+            if let Some(requested) = params
+                .get("model")
+                .and_then(Value::as_str)
+                .filter(|model| !model.is_empty())
+                .or_else(|| {
+                    params
+                        .get("modelId")
+                        .and_then(Value::as_str)
+                        .filter(|model| !model.is_empty())
+                })
+                .and_then(base_model_id)
+            {
+                overrides.insert("model".into(), json!(requested));
+            }
+            session::create(Some(&cwd), true, Some(&overrides), true, None, false)
                 .map_err(|_| DispatchError::Other)?
         };
         let broker = Arc::new(
@@ -950,16 +1236,20 @@ impl Server {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
+        let catalog = models_for(&conv.ctl.agent_cfg());
         self.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .sessions
             .insert(sid.clone(), conv);
-        Ok(if load {
-            Map::new()
-        } else {
-            obj(json!({"sessionId": sid}))
-        })
+        let mut result = obj(json!({
+            "models": catalog.get("models"),
+            "configOptions": catalog.get("configOptions"),
+        }));
+        if !load {
+            result.insert("sessionId".into(), json!(sid));
+        }
+        Ok(result)
     }
 
     pub fn close(&self) {
@@ -1318,6 +1608,8 @@ mod tests {
     struct FakeResponses {
         url: String,
         requests: Arc<Mutex<Vec<Value>>>,
+        model_requests: Arc<AtomicUsize>,
+        model_status: Arc<AtomicUsize>,
     }
 
     fn say(text: &str) -> Value {
@@ -1337,17 +1629,27 @@ mod tests {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let port = listener.local_addr().unwrap().port();
             let requests: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+            let model_requests = Arc::new(AtomicUsize::new(0));
+            let model_status = Arc::new(AtomicUsize::new(200));
             let script = Arc::new(Mutex::new(std::collections::VecDeque::from(script)));
             {
                 let requests = Arc::clone(&requests);
+                let model_requests = Arc::clone(&model_requests);
+                let model_status = Arc::clone(&model_status);
                 std::thread::spawn(move || {
                     for stream in listener.incoming() {
                         let Ok(mut stream) = stream else { break };
                         let requests = Arc::clone(&requests);
+                        let model_requests = Arc::clone(&model_requests);
+                        let model_status = Arc::clone(&model_status);
                         let script = Arc::clone(&script);
                         std::thread::spawn(move || {
                             let mut reader = BufReader::new(stream.try_clone().unwrap());
+                            let mut request_line = String::new();
+                            let _ = reader.read_line(&mut request_line);
+                            let path = request_line.split_whitespace().nth(1).unwrap_or_default();
                             let mut length = 0usize;
+                            let mut authorized = false;
                             loop {
                                 let mut line = String::new();
                                 if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
@@ -1357,7 +1659,40 @@ mod tests {
                                     if name.trim().eq_ignore_ascii_case("content-length") {
                                         length = value.trim().parse().unwrap_or(0);
                                     }
+                                    if name.trim().eq_ignore_ascii_case("authorization")
+                                        && value.trim() == "Bearer offline-test"
+                                    {
+                                        authorized = true;
+                                    }
                                 }
+                            }
+                            if path.ends_with("/models") {
+                                model_requests.fetch_add(1, Ordering::SeqCst);
+                                let status = if authorized {
+                                    model_status.load(Ordering::SeqCst)
+                                } else {
+                                    401
+                                };
+                                let payload = if status == 200 {
+                                    json!({"data": [
+                                        {"id": "fixture/two", "name": "Second"},
+                                        {"id": "fixture/two[low]", "name": "Duplicate"},
+                                        {"id": "fixture/hidden", "visibility": "hidden"},
+                                        {"id": "fixture/hidden-label", "name": "【隐藏】hidden"},
+                                        {"id": "fixture/one", "name": "First"},
+                                        {"id": "", "name": "Empty"},
+                                        "not a model",
+                                    ]})
+                                } else {
+                                    json!({"error": "synthetic provider failure"})
+                                };
+                                let body = payload.to_string();
+                                let _ = write!(
+                                    stream,
+                                    "HTTP/1.1 {status} Fixture\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                    body.len(),
+                                );
+                                return;
                             }
                             let mut body = vec![0u8; length];
                             let _ = reader.read_exact(&mut body);
@@ -1437,10 +1772,28 @@ mod tests {
             FakeResponses {
                 url: format!("http://127.0.0.1:{port}"),
                 requests,
+                model_requests,
+                model_status,
             }
         }
 
+        fn configure_models(&self) {
+            std::env::set_var("ACP_TEST_KEY", "offline-test");
+            session::write_settings(
+                &json!({
+                    "api_base": format!("{}/v1", self.url), "provider": "openai-responses",
+                    "api_key_env": "ACP_TEST_KEY", "model": "fixture/current",
+                    "session_titles": "off",
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+            )
+            .unwrap();
+        }
+
         fn configure(&self) {
+            self.model_status.store(503, Ordering::SeqCst);
             std::env::set_var("ACP_TEST_KEY", "offline-test");
             session::write_settings(
                 &json!({
@@ -1534,6 +1887,16 @@ mod tests {
             )
         }
 
+        fn complete(&mut self, sid: &str, text: &str) -> Map<String, Value> {
+            let rid = self.prompt(sid, text);
+            self.response(rid)
+        }
+
+        fn attempt(&mut self, method: &str, params: Value) -> Map<String, Value> {
+            let rid = self.send(method, params);
+            self.response(rid)
+        }
+
         fn updates(&self, kind: &str) -> Vec<Value> {
             self.out
                 .lock()
@@ -1597,12 +1960,13 @@ mod tests {
     #[test]
     fn prompt_bash_stream_and_reload() {
         let (root, _guard) = home_root("prompt");
+        let command = if cfg!(windows) {
+            "echo acp-demo > result.txt & type result.txt"
+        } else {
+            "printf acp-demo > result.txt; printf running"
+        };
         let srv = FakeResponses::new(vec![
-            vec![call(
-                "bash",
-                1,
-                json!({"command": "printf acp-demo > result.txt; printf running"}),
-            )],
+            vec![call("bash", 1, json!({"command": command}))],
             vec![say("Done ✓")],
             vec![say("Resumed")],
         ]);
@@ -1610,13 +1974,16 @@ mod tests {
         let mut peer = Peer::new();
         peer.initialize();
         let sid = peer.new_session(&root, json!([]));
+        assert!(srv.model_requests.load(Ordering::SeqCst) > 0);
         let reply = {
             let rid = peer.prompt(&sid, "write a file");
             peer.response(rid)
         };
         assert_eq!(reply["result"], json!({"stopReason": "end_turn"}));
         assert_eq!(
-            std::fs::read_to_string(root.join("result.txt")).unwrap(),
+            std::fs::read_to_string(root.join("result.txt"))
+                .unwrap()
+                .trim(),
             "acp-demo"
         );
         let chunks: String = peer
@@ -1915,7 +2282,11 @@ mod tests {
             "session/load",
             json!({"sessionId": sid, "cwd": root.to_string_lossy(), "mcpServers": []}),
         );
-        assert_eq!(result, json!({}));
+        assert_eq!(
+            result["models"]["currentModelId"],
+            json!(session::DEFAULT_MODEL)
+        );
+        assert_eq!(result["configOptions"][0]["id"], json!("model"));
         let asked: Vec<String> = resumed
             .updates("user_message_chunk")
             .iter()
@@ -1939,6 +2310,276 @@ mod tests {
                 .collect::<Vec<_>>()
         );
         resumed.close();
+    }
+
+    #[test]
+    fn compact_slash_prompt_runs_native_compaction_without_becoming_user_text() {
+        let (root, _guard) = home_root("compact-slash");
+        let srv = FakeResponses::new(vec![
+            vec![say("A concise summary of the earlier work.")],
+            vec![say("This was an ordinary prompt, not a command.")],
+        ]);
+        srv.configure_models();
+        let overrides = json!({
+            "compaction": {"enabled": false}
+        });
+        let directory =
+            session::create(Some(&root), true, overrides.as_object(), true, None, false).unwrap();
+        let mut seed = agent::Agent::new(directory.clone());
+        seed.start().unwrap();
+        seed.items = vec![
+            json!({"type": "message", "role": "user", "content": [
+                {"type": "input_text", "text": "old task ".repeat(800)}
+            ]}),
+            json!({"type": "message", "role": "assistant", "content": [
+                {"type": "output_text", "text": "old answer ".repeat(800)}
+            ]}),
+            json!({"type": "message", "role": "user", "content": [
+                {"type": "input_text", "text": "recent question"}
+            ]}),
+        ];
+        assert!(seed.save_transcript(true));
+        drop(seed);
+
+        let sid = directory
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let mut peer = Peer::new();
+        peer.initialize();
+        peer.request(
+            "session/load",
+            json!({"sessionId": sid, "cwd": root.to_string_lossy(), "mcpServers": []}),
+        );
+        let compacted = peer.complete(&sid, "/compact");
+        assert_eq!(compacted["result"]["stopReason"], json!("end_turn"));
+        let requests = srv.requests.lock().unwrap().clone();
+        assert_eq!(
+            requests.len(),
+            1,
+            "only the summarizer should call the provider"
+        );
+        assert_eq!(
+            requests[0]["instructions"],
+            json!(crate::compaction::SYSTEM)
+        );
+        let compact_updates = peer.updates("agent_message_chunk");
+        assert!(
+            compact_updates.iter().any(|update| {
+                update["content"]["text"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("compacted"))
+            }),
+            "{compact_updates:?}"
+        );
+        let archive = directory.join("log").join("outputs");
+        assert!(std::fs::read_dir(archive)
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|entry| entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("compaction-")));
+
+        let ordinary = peer.complete(&sid, "/compact please");
+        assert_eq!(ordinary["result"]["stopReason"], json!("end_turn"));
+        let requests = srv.requests.lock().unwrap();
+        assert!(requests.len() >= 2);
+        assert!(requests
+            .iter()
+            .any(|request| request["input"].to_string().contains("/compact please")));
+        drop(requests);
+        let transcript: Value =
+            serde_json::from_slice(&std::fs::read(directory.join("transcript.json")).unwrap())
+                .unwrap();
+        assert!(!transcript.to_string().contains("\"/compact\""));
+        assert!(transcript.to_string().contains("/compact please"));
+
+        let short_sid = peer.new_session(&root, json!([]));
+        let calls_before = srv.requests.lock().unwrap().len();
+        let no_change = peer.complete(&short_sid, "/compact");
+        assert_eq!(no_change["result"]["stopReason"], json!("end_turn"));
+        assert_eq!(srv.requests.lock().unwrap().len(), calls_before);
+        assert!(peer.updates("agent_message_chunk").iter().any(|update| {
+            update["content"]["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("No safe older turn was available"))
+        }));
+        peer.close();
+    }
+
+    #[test]
+    fn model_picker_discovers_switches_reloads_and_falls_back() {
+        let (root, _guard) = home_root("model-picker");
+        let srv = FakeResponses::new(vec![
+            vec![say("Original")],
+            vec![say("Switched with the legacy method")],
+            vec![say("Switched with the config option")],
+            vec![say("Independent session")],
+            vec![say("Restored session")],
+            vec![say("Catalog unavailable")],
+        ]);
+        srv.configure_models();
+
+        let mut peer = Peer::new();
+        peer.initialize();
+        let created = peer.request(
+            "session/new",
+            json!({"cwd": root.to_string_lossy(), "mcpServers": []}),
+        );
+        let sid = created["sessionId"].as_str().unwrap().to_string();
+        let expected_models = json!({
+            "availableModels": [
+                {"modelId": "fixture/current", "name": "fixture/current", "description": "fixture/current"},
+                {"modelId": "fixture/two", "name": "Second", "description": "fixture/two"},
+                {"modelId": "fixture/one", "name": "First", "description": "fixture/one"},
+            ],
+            "currentModelId": "fixture/current",
+        });
+        assert_eq!(created["models"], expected_models);
+        let option = &created["configOptions"][0];
+        assert_eq!(option["id"], json!("model"));
+        assert_eq!(option["category"], json!("model"));
+        assert_eq!(option["type"], json!("select"));
+        assert_eq!(option["currentValue"], json!("fixture/current"));
+        assert_eq!(option["options"][0]["name"], json!("fixture/current"));
+        assert_eq!(option["options"][1]["name"], json!("Second"));
+
+        let reply = peer.complete(&sid, "original model");
+        assert_eq!(reply["result"]["stopReason"], json!("end_turn"));
+        let changed = peer.request(
+            "session/set_model",
+            json!({"sessionId": sid, "modelId": "fixture/two[low]"}),
+        );
+        assert_eq!(changed["models"]["currentModelId"], json!("fixture/two"));
+        let updates = peer.updates("config_option_update");
+        assert_eq!(
+            updates.last().unwrap()["configOptions"][0]["currentValue"],
+            json!("fixture/two")
+        );
+        let reply = peer.complete(&sid, "legacy method model");
+        assert_eq!(reply["result"]["stopReason"], json!("end_turn"));
+        let changed = peer.request(
+            "session/set_config_option",
+            json!({"sessionId": sid, "configId": "model", "value": "fixture/one[high]"}),
+        );
+        assert_eq!(changed["models"]["currentModelId"], json!("fixture/one"));
+        assert_eq!(
+            peer.updates("config_option_update").last().unwrap()["configOptions"][0]
+                ["currentValue"],
+            json!("fixture/one")
+        );
+        assert_eq!(
+            peer.complete(&sid, "config option model")["result"]["stopReason"],
+            json!("end_turn")
+        );
+
+        for invalid in [json!(""), json!(" fixture/two"), json!(4)] {
+            let error = peer.attempt(
+                "session/set_model",
+                json!({"sessionId": sid, "modelId": invalid}),
+            );
+            assert_eq!(error["error"]["code"], json!(-32602), "{error:?}");
+        }
+        let error = peer.attempt(
+            "session/set_config_option",
+            json!({"sessionId": sid, "configId": "unsupported", "value": "fixture/two"}),
+        );
+        assert_eq!(error["error"]["code"], json!(-32602));
+        let error = peer.attempt(
+            "session/set_model",
+            json!({"sessionId": "unknown", "modelId": "fixture/two"}),
+        );
+        assert_eq!(error["error"]["code"], json!(-32602));
+        let conv = peer.server.state.lock().unwrap().sessions[&sid].clone();
+        conv.state.lock().unwrap().active = true;
+        let error = peer.attempt(
+            "session/set_model",
+            json!({"sessionId": sid, "modelId": "fixture/two"}),
+        );
+        conv.state.lock().unwrap().active = false;
+        assert_eq!(error["error"]["code"], json!(-32000));
+
+        let second = peer.request(
+            "session/new",
+            json!({"cwd": root.to_string_lossy(), "mcpServers": [], "model": "fixture/two[low]"}),
+        );
+        let second_sid = second["sessionId"].as_str().unwrap().to_string();
+        assert_eq!(second["models"]["currentModelId"], json!("fixture/two"));
+        assert_eq!(
+            peer.complete(&second_sid, "independent model")["result"]["stopReason"],
+            json!("end_turn")
+        );
+        assert_eq!(
+            srv.requests
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|request| request["model"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            [
+                "fixture/current",
+                "fixture/two",
+                "fixture/one",
+                "fixture/two"
+            ]
+        );
+        peer.close();
+
+        let mut resumed = Peer::new();
+        resumed.initialize();
+        let loaded = resumed.request(
+            "session/load",
+            json!({"sessionId": sid, "cwd": root.to_string_lossy(), "mcpServers": []}),
+        );
+        assert_eq!(loaded["models"]["currentModelId"], json!("fixture/one"));
+        assert!(loaded.get("sessionId").is_none());
+        assert!(!resumed.updates("user_message_chunk").is_empty());
+        assert_eq!(
+            resumed.complete(&sid, "after restart")["result"]["stopReason"],
+            json!("end_turn")
+        );
+        resumed.close();
+        assert_eq!(
+            srv.requests.lock().unwrap().last().unwrap()["model"],
+            json!("fixture/one")
+        );
+        assert!(srv.model_requests.load(Ordering::SeqCst) >= 5);
+
+        srv.model_status.store(503, Ordering::SeqCst);
+        let mut offline = Peer::new();
+        offline.initialize();
+        let failed = offline.request(
+            "session/new",
+            json!({"cwd": root.to_string_lossy(), "mcpServers": []}),
+        );
+        assert_eq!(
+            failed["models"],
+            json!({
+                "availableModels": [{"modelId": "fixture/current", "name": "fixture/current", "description": "fixture/current"}],
+                "currentModelId": "fixture/current",
+            })
+        );
+        assert_eq!(
+            failed["configOptions"][0]["currentValue"],
+            json!("fixture/current")
+        );
+        let sid = failed["sessionId"].as_str().unwrap();
+        let changed = offline.request(
+            "session/set_model",
+            json!({"sessionId": sid, "modelId": "fixture/two"}),
+        );
+        assert_eq!(changed["models"]["currentModelId"], json!("fixture/two"));
+        assert_eq!(
+            offline.complete(sid, "catalog offline")["result"]["stopReason"],
+            json!("end_turn")
+        );
+        assert_eq!(
+            srv.requests.lock().unwrap().last().unwrap()["model"],
+            json!("fixture/two")
+        );
+        offline.close();
     }
 
     #[test]
