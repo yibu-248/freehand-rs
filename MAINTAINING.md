@@ -43,6 +43,18 @@ and private agent profiles (`.cb-profile/`) are excluded. Do not commit provider
 credentials, user transcripts, session state, toolchains or Cargo build targets.
 A source checkout does not recreate private provider settings or user sessions.
 
+## Windows shell temporary files
+
+When the process cannot write the user temp folder, create `tmp` inside the
+private agent profile. In that profile's `config.json`, merge the absolute
+path into `shell_environment_policy.set` under `TEMP`, `TMP` and `TMPDIR`.
+Preserve existing settings and do not commit machine paths. Start a new
+session to pick up the change. To roll back, restore the previous values.
+
+This only changes where shell children create temporary files. The ACP
+session cwd remains the project directory; absolute paths still use normal
+Windows access checks. Do not change drive ACLs or elevate the launcher.
+
 ## Validation and building
 
 The explicit publication allowlist is scanned for accidental credentials and
