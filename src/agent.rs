@@ -7312,6 +7312,7 @@ impl SessionLock {
     fn acquire(path: &Path, root: &Path) -> AgentResult<Self> {
         let file = std::fs::OpenOptions::new()
             .create(true)
+            .read(cfg!(windows))
             .append(true)
             .open(path)?;
         if crate::osutil::can_lock() {
