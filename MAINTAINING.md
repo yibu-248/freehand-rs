@@ -50,19 +50,26 @@ installed under a Low-labelled build tree can itself inherit Low integrity,
 even if the launcher is running at a higher level. Changing the temporary
 folder or approving a tool in the client does not change that process token.
 
-For the local standalone Windows install, verify the release hash and check
-**the deployed image** after each replacement. Keep the trusted executable
-at Medium integrity, not High. Scope the installation setting to that file,
-not its parent, the workspace or a drive. Do not change the DACL, the
-launcher token or an intentional sandbox. A Medium label is not a restricted
-account: the launching account and its grants still matter. To roll back,
-restore the previous image label and restart only the affected ACP process.
+For this user's explicitly authorized full-disk development agent, the trusted
+launcher already runs at High integrity. Set the integrity label on the exact
+deployed executable to High so it inherits the launcher's High token. This
+allows shell children to create files directly under `C:\` where the account
+DACL permits it. It does not change the drive or directory DACLs. A High
+label does not elevate a Medium parent; this setup depends on the existing
+High ClawBench launcher.
 
-Verify in a fresh shell launched by the agent, not in the installer shell.
-Check the shell integrity, cwd and temp directory separately. An existing
-directory handle with add-file access does not prove that a complete write
-and delete cycle will work. Only test with a unique, exclusively created,
-delete-on-close file in a location explicitly approved for testing.
+High integrity gives every tool child the account's elevated permissions;
+there is no per-command permission gate in this integration. Treat it as an
+explicit administrator-level grant. Never apply the label to a directory,
+workspace tree or drive. Confirm the exact executable path and its known
+release hash before changing it. To revoke this grant, stop old ACP processes,
+set that one file back to Medium, and start a new session.
+
+After deployment, validate the actual process token, not only the file label.
+Use a unique direct-child `C:\` test file, verify write/read/update/delete,
+and confirm no test path remains. An open-directory access check does not
+prove direct-child file creation.
+
 
 ## Windows shell temporary files
 
