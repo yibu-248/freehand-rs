@@ -43,6 +43,27 @@ and private agent profiles (`.cb-profile/`) are excluded. Do not commit provider
 credentials, user transcripts, session state, toolchains or Cargo build targets.
 A source checkout does not recreate private provider settings or user sessions.
 
+## Windows deployment integrity
+
+The session working directory is not a filesystem allowlist. An executable
+installed under a Low-labelled build tree can itself inherit Low integrity,
+even if the launcher is running at a higher level. Changing the temporary
+folder or approving a tool in the client does not change that process token.
+
+For the local standalone Windows install, verify the release hash and check
+**the deployed image** after each replacement. Keep the trusted executable
+at Medium integrity, not High. Scope the installation setting to that file,
+not its parent, the workspace or a drive. Do not change the DACL, the
+launcher token or an intentional sandbox. A Medium label is not a restricted
+account: the launching account and its grants still matter. To roll back,
+restore the previous image label and restart only the affected ACP process.
+
+Verify in a fresh shell launched by the agent, not in the installer shell.
+Check the shell integrity, cwd and temp directory separately. An existing
+directory handle with add-file access does not prove that a complete write
+and delete cycle will work. Only test with a unique, exclusively created,
+delete-on-close file in a location explicitly approved for testing.
+
 ## Windows shell temporary files
 
 When the process cannot write the user temp folder, create `tmp` inside the
