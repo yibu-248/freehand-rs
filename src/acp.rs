@@ -179,6 +179,45 @@ struct ConversationState {
     not_sent: bool, // the turn ended before the prompt was recorded
     tool: Option<String>,
     output: String,
+    context_window: Option<i64>,
+    reasoning_efforts: Option<Vec<String>>,
+    usage_before: UsageTotals,
+}
+
+#[derive(Clone, Copy, Default)]
+struct UsageTotals {
+    input: i64,
+    output: i64,
+    thought: i64,
+    cached_read: i64,
+    cached_write: i64,
+}
+impl UsageTotals {
+    fn from_meta(meta: &Map<String, Value>) -> Self {
+        let get = |key: &str| meta.get(key).and_then(Value::as_i64).unwrap_or(0).max(0);
+        Self {
+            input: get("input_tokens"),
+            output: get("output_tokens"),
+            thought: get("reasoning_tokens"),
+            cached_read: get("cached_tokens"),
+            cached_write: get("cache_write_tokens"),
+        }
+    }
+    fn since(self, before: Self) -> Value {
+        let input = self.input.saturating_sub(before.input);
+        let output = self.output.saturating_sub(before.output);
+        let thought = self.thought.saturating_sub(before.thought);
+        let cached_read = self.cached_read.saturating_sub(before.cached_read);
+        let cached_write = self.cached_write.saturating_sub(before.cached_write);
+        json!({
+            "totalTokens": input + output,
+            "inputTokens": input,
+            "outputTokens": output,
+            "thoughtTokens": thought,
+            "cachedReadTokens": cached_read,
+            "cachedWriteTokens": cached_write,
+        })
+    }
 }
 
 pub struct Conversation {
@@ -207,6 +246,9 @@ impl Conversation {
                 not_sent: false,
                 tool: None,
                 output: String::new(),
+                context_window: None,
+                reasoning_efforts: None,
+                usage_before: UsageTotals::default(),
             }),
             cancel_done: Mutex::new(true),
             cancel_cvar: std::sync::Condvar::new(),
@@ -249,6 +291,51 @@ impl Conversation {
                 "content": {"type": "text", "text": text},
             })));
         }
+    }
+
+    fn set_model_capabilities(&self, window: Option<i64>, efforts: Option<Vec<String>>) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.context_window = window.filter(|value| *value > 0);
+        state.reasoning_efforts = efforts;
+    }
+
+    fn supports_reasoning_effort(&self, effort: &str) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reasoning_efforts
+            .as_ref()
+            .is_none_or(|efforts| efforts.iter().any(|value| value == effort))
+    }
+
+    fn publish_usage(&self) {
+        let meta = self.ctl.agent_meta();
+        let used = meta
+            .get("last_context_tokens")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let size = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .context_window;
+        let Some(size) = size.filter(|value| *value > 0) else {
+            return;
+        };
+        if used <= 0 {
+            return;
+        }
+        let mut update = obj(json!({
+            "sessionUpdate": "usage_update",
+            "used": used,
+            "size": size,
+        }));
+        if meta.get("cost_known") != Some(&Value::Bool(false)) {
+            if let Some(amount) = meta.get("cost_usd").and_then(Value::as_f64) {
+                update.insert("cost".into(), json!({"amount": amount, "currency": "USD"}));
+            }
+        }
+        self.update(update);
     }
 
     fn start_tool(&self, event: &Map<String, Value>) {
@@ -331,6 +418,7 @@ impl Conversation {
                     self.text(channel, &format!("{prefix}{delta}"));
                 }
             }
+            "usage" => self.publish_usage(),
             "retry" | "transport_fallback" => {
                 // ACP chunks cannot be retracted; separate a restarted response from its
                 // partial predecessor.
@@ -343,6 +431,7 @@ impl Conversation {
                 self.text("agent_message_chunk", "Compacting context...\n");
             }
             "compaction" => {
+                self.publish_usage();
                 if let Some(note) = event.get("note").and_then(Value::as_str) {
                     self.text("agent_message_chunk", &format!("\n{note}\n"));
                 }
@@ -414,6 +503,7 @@ impl Conversation {
         finish: Arc<dyn Fn(Value, Map<String, Value>) + Send + Sync>,
     ) -> Result<(), RpcError> {
         let (text, images) = content(blocks)?;
+        let usage_before = UsageTotals::from_meta(&self.ctl.agent_meta());
         {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if state.active {
@@ -433,6 +523,7 @@ impl Conversation {
             }
             state.message = Channel::default();
             state.thought = Channel::default();
+            state.usage_before = usage_before;
             state.active = true;
             state.cancelled = false;
             state.status = "error".into();
@@ -461,6 +552,8 @@ impl Conversation {
                                 .unwrap_or_else(|e| e.into_inner());
                         }
                     }
+                    let usage_after = UsageTotals::from_meta(&conv.ctl.agent_meta());
+                    conv.publish_usage();
                     let (reply, tool_output) = {
                         let mut state = conv.state.lock().unwrap_or_else(|e| e.into_inner());
                         let tool_output = if state.tool.is_some() {
@@ -488,7 +581,10 @@ impl Conversation {
                         } else if state.cancelled || state.status == "interrupted" {
                             obj(json!({"result": {"stopReason": "cancelled"}}))
                         } else if let Some(reason) = reasons.get(state.status.as_str()) {
-                            obj(json!({"result": {"stopReason": reason}}))
+                            obj(json!({"result": {
+                                "stopReason": reason,
+                                "usage": usage_after.since(state.usage_before),
+                            }}))
                         } else {
                             obj(json!({"error": {
                                 "code": -32603,
@@ -725,6 +821,93 @@ fn base_model_id(value: &str) -> Option<String> {
     (!model.is_empty()).then(|| model.to_string())
 }
 
+fn model_context_window(item: &Map<String, Value>) -> Option<i64> {
+    [
+        "context_window",
+        "contextWindow",
+        "input_token_limit",
+        "context_length",
+    ]
+    .into_iter()
+    .find_map(|key| item.get(key).and_then(Value::as_i64).filter(|n| *n > 0))
+    .or_else(|| {
+        item.get("limit")
+            .and_then(|v| v.get("context"))
+            .and_then(Value::as_i64)
+            .filter(|n| *n > 0)
+    })
+}
+
+fn model_reasoning_efforts(item: &Map<String, Value>) -> Option<Vec<String>> {
+    let levels = item
+        .get("supported_reasoning_levels")
+        .and_then(Value::as_array)
+        .or_else(|| item.get("reasoning_levels").and_then(Value::as_array));
+    if let Some(levels) = levels {
+        let efforts: Vec<String> = levels
+            .iter()
+            .filter_map(|level| {
+                level.as_str().map(str::to_string).or_else(|| {
+                    level
+                        .get("effort")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                })
+            })
+            .filter(|effort| crate::modelmetadata::LEVELS.contains(&effort.as_str()))
+            .collect();
+        return Some(efforts);
+    }
+    if item.get("reasoning") == Some(&Value::Bool(false)) {
+        return Some(Vec::new());
+    }
+    None
+}
+
+fn effort_option(
+    config: &Map<String, Value>,
+    current: &str,
+    advertised: Option<&[String]>,
+) -> Option<Value> {
+    let efforts: Vec<String> = advertised
+        .map(|efforts| efforts.to_vec())
+        .unwrap_or_else(|| session::model_efforts(config, Some(current)))
+        .into_iter()
+        .filter(|effort| effort != "none")
+        .collect();
+    if efforts.is_empty() {
+        return None;
+    }
+    let configured = config
+        .get("reasoning_effort")
+        .filter(|value| value.is_string())
+        .cloned()
+        .unwrap_or_else(|| json!("high"));
+    let current_effort = session::fit_effort(&configured, &efforts)
+        .as_str()
+        .map(str::to_string)?;
+    let options: Vec<Value> = efforts
+        .iter()
+        .map(|effort| {
+            let mut chars = effort.chars();
+            let name = chars
+                .next()
+                .map(|first| first.to_uppercase().collect::<String>() + chars.as_str())
+                .unwrap_or_default();
+            json!({"value": effort, "name": name})
+        })
+        .collect();
+    Some(json!({
+        "id": "thinkingEffort",
+        "name": "Thinking effort",
+        "description": "Controls the reasoning effort used for this session.",
+        "category": "thought_level",
+        "type": "select",
+        "currentValue": current_effort,
+        "options": options,
+    }))
+}
+
 /// Discover selectable models from this session's configured provider, like ACP clients expect.
 /// A broken or unavailable models endpoint must not prevent the configured model from appearing
 /// or stop a session from opening.
@@ -736,6 +919,8 @@ fn models_for(config: &Map<String, Value>) -> Map<String, Value> {
         .unwrap_or_default();
     let mut available: Vec<Map<String, Value>> = Vec::new();
     let mut seen = HashSet::new();
+    let mut current_window = session::context_window(&current, None);
+    let mut current_efforts = None;
     let base = config
         .get("api_base")
         .and_then(Value::as_str)
@@ -778,6 +963,10 @@ fn models_for(config: &Map<String, Value>) -> Map<String, Value> {
                         let Some(slug) = slug else { continue };
                         if !seen.insert(slug.clone()) {
                             continue;
+                        }
+                        if slug == current {
+                            current_window = model_context_window(item).or(current_window);
+                            current_efforts = model_reasoning_efforts(item);
                         }
                         let name = item
                             .get("display_name")
@@ -823,21 +1012,26 @@ fn models_for(config: &Map<String, Value>) -> Map<String, Value> {
         "availableModels": available,
         "currentModelId": current,
     });
+    let mut config_options = Vec::new();
+    if !current.is_empty() {
+        config_options.push(json!({
+            "id": "model",
+            "name": "Model",
+            "description": "Choose the model used for this session.",
+            "category": "model",
+            "type": "select",
+            "currentValue": current,
+            "options": options,
+        }));
+        if let Some(effort) = effort_option(config, &current, current_efforts.as_deref()) {
+            config_options.push(effort);
+        }
+    }
     obj(json!({
         "models": models,
-        "configOptions": if current.is_empty() {
-            json!([])
-        } else {
-            json!([{
-                "id": "model",
-                "name": "Model",
-                "description": "Choose the model used for this session.",
-                "category": "model",
-                "type": "select",
-                "currentValue": current,
-                "options": options,
-            }])
-        },
+        "configOptions": config_options,
+        "contextWindow": current_window,
+        "reasoningEfforts": current_efforts,
     }))
 }
 
@@ -1051,35 +1245,80 @@ impl Server {
                         "Unknown sessionId; create or load the session first.",
                     )
                 })?;
-            let selected = if method == "session/set_model" {
-                params
+            let (setting, selected_model, selected_effort) = if method == "session/set_model" {
+                let selected = params
                     .get("modelId")
                     .and_then(Value::as_str)
                     .filter(|value| !value.is_empty())
                     .or_else(|| params.get("model").and_then(Value::as_str))
+                    .and_then(base_model_id)
+                    .ok_or_else(|| RpcError::new(-32602, "A valid model id is required."))?;
+                ("model", Some(selected), None)
             } else {
                 let option = params
                     .get("configId")
                     .and_then(Value::as_str)
                     .filter(|value| !value.is_empty())
                     .or_else(|| params.get("id").and_then(Value::as_str));
-                if option != Some("model") {
-                    return Err(RpcError::new(-32602, "Unknown configuration option.").into());
+                let value = params
+                    .get("value")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| {
+                        RpcError::new(-32602, "A non-empty configuration value is required.")
+                    })?;
+                match option {
+                    Some("model") => (
+                        "model",
+                        Some(base_model_id(value).ok_or_else(|| {
+                            RpcError::new(-32602, "A valid model id is required.")
+                        })?),
+                        None,
+                    ),
+                    Some("thinkingEffort" | "reasoning_effort" | "thought_level") => {
+                        ("reasoning_effort", None, Some(value.to_string()))
+                    }
+                    _ => return Err(RpcError::new(-32602, "Unknown configuration option.").into()),
                 }
-                params.get("value").and_then(Value::as_str)
-            }
-            .and_then(base_model_id)
-            .ok_or_else(|| RpcError::new(-32602, "A valid model id is required."))?;
+            };
             if conv.active() || conv.ctl.busy() || conv.ctl.locked_elsewhere() {
                 return Err(
                     RpcError::new(-32000, "Cannot switch models during an active turn.").into(),
                 );
             }
+            if let Some(effort) = selected_effort.as_deref() {
+                if !conv.supports_reasoning_effort(effort) {
+                    return Err(RpcError::new(
+                        -32602,
+                        "The selected model does not advertise this reasoning effort.",
+                    )
+                    .into());
+                }
+            }
             // Explicit ACP clients may supply a model that the optional discovery endpoint omits.
+            let value = selected_model
+                .map(|model| json!(model))
+                .or_else(|| selected_effort.map(|effort| json!(effort)))
+                .ok_or_else(|| RpcError::new(-32602, "A valid configuration value is required."))?;
             conv.ctl
-                .configure("model", json!(selected))
+                .configure(setting, value)
                 .map_err(|exc| RpcError::new(-32000, exc.message))?;
             let result = models_for(&conv.ctl.agent_cfg());
+            if setting == "model" {
+                conv.set_model_capabilities(
+                    result.get("contextWindow").and_then(Value::as_i64),
+                    result
+                        .get("reasoningEfforts")
+                        .and_then(Value::as_array)
+                        .map(|values| {
+                            values
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_string)
+                                .collect()
+                        }),
+                );
+            }
             if let Some(options) = result.get("configOptions") {
                 conv.update(obj(json!({
                     "sessionUpdate": "config_option_update",
@@ -1314,11 +1553,27 @@ impl Server {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
         let catalog = models_for(&conv.ctl.agent_cfg());
+        conv.set_model_capabilities(
+            catalog.get("contextWindow").and_then(Value::as_i64),
+            catalog
+                .get("reasoningEfforts")
+                .and_then(Value::as_array)
+                .map(|values| {
+                    values
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                }),
+        );
         self.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .sessions
-            .insert(sid.clone(), conv);
+            .insert(sid.clone(), Arc::clone(&conv));
+        if load {
+            conv.publish_usage();
+        }
         let mut result = obj(json!({
             "models": catalog.get("models"),
             "configOptions": catalog.get("configOptions"),
@@ -1752,11 +2007,13 @@ mod tests {
                                 };
                                 let payload = if status == 200 {
                                     json!({"data": [
+                                        {"id": "fixture/current", "name": "fixture/current", "context_window": 150000},
                                         {"id": "fixture/two", "name": "Second"},
                                         {"id": "fixture/two[low]", "name": "Duplicate"},
                                         {"id": "fixture/hidden", "visibility": "hidden"},
                                         {"id": "fixture/hidden-label", "name": "【隐藏】hidden"},
-                                        {"id": "fixture/one", "name": "First"},
+                                        {"id": "fixture/one", "name": "First",
+                                         "reasoning_levels": ["low", "medium", "high"]},
                                         {"id": "", "name": "Empty"},
                                         "not a model",
                                     ]})
@@ -2085,7 +2342,7 @@ mod tests {
             let rid = peer.prompt(&sid, "write a file");
             peer.response(rid)
         };
-        assert_eq!(reply["result"], json!({"stopReason": "end_turn"}));
+        assert_eq!(reply["result"]["stopReason"], json!("end_turn"));
         assert_eq!(
             std::fs::read_to_string(root.join("result.txt"))
                 .unwrap()
@@ -2246,7 +2503,7 @@ mod tests {
             let rid = peer.prompt(&sid, "write a file");
             peer.response(rid)
         };
-        assert_eq!(reply["result"], json!({"stopReason": "end_turn"}));
+        assert_eq!(reply["result"]["stopReason"], json!("end_turn"));
         assert_eq!(
             std::fs::read_to_string(root.join("hello.txt"))
                 .unwrap()
@@ -2409,6 +2666,7 @@ mod tests {
             json!(session::DEFAULT_MODEL)
         );
         assert_eq!(result["configOptions"][0]["id"], json!("model"));
+        assert_eq!(result["configOptions"][1]["id"], json!("thinkingEffort"));
         let asked: Vec<String> = resumed
             .updates("user_message_chunk")
             .iter()
@@ -2534,10 +2792,22 @@ mod tests {
     #[test]
     fn model_picker_discovers_switches_reloads_and_falls_back() {
         let (root, _guard) = home_root("model-picker");
+        let home = root.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        session::_atomic_write_json(
+            &home.join("models.json"),
+            &json!({"models": {
+                "fixture/current": {"context_window": 120000},
+                "fixture/two": {"context_window": 90000},
+                "fixture/one": {"context_window": 60000},
+            }}),
+        )
+        .unwrap();
         let srv = FakeResponses::new(vec![
             vec![say("Original")],
             vec![say("Switched with the legacy method")],
             vec![say("Switched with the config option")],
+            vec![say("Configured effort")],
             vec![say("Independent session")],
             vec![say("Restored session")],
             vec![say("Catalog unavailable")],
@@ -2567,9 +2837,31 @@ mod tests {
         assert_eq!(option["currentValue"], json!("fixture/current"));
         assert_eq!(option["options"][0]["name"], json!("fixture/current"));
         assert_eq!(option["options"][1]["name"], json!("Second"));
+        let effort_option = &created["configOptions"][1];
+        assert_eq!(effort_option["id"], json!("thinkingEffort"));
+        assert_eq!(effort_option["category"], json!("thought_level"));
+        assert!(effort_option["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|option| option["value"] == json!("medium")));
 
         let reply = peer.complete(&sid, "original model");
         assert_eq!(reply["result"]["stopReason"], json!("end_turn"));
+        assert_eq!(
+            reply["result"]["usage"],
+            json!({
+                "totalTokens": 1000 + 50,
+                "inputTokens": 1000,
+                "outputTokens": 50,
+                "thoughtTokens": 20,
+                "cachedReadTokens": 900,
+                "cachedWriteTokens": 0,
+            })
+        );
+        let usage = peer.updates("usage_update").last().unwrap().clone();
+        assert_eq!(usage["used"], json!(1000));
+        assert_eq!(usage["size"], json!(150000));
         let changed = peer.request(
             "session/set_model",
             json!({"sessionId": sid, "modelId": "fixture/two[low]"}),
@@ -2596,6 +2888,22 @@ mod tests {
             peer.complete(&sid, "config option model")["result"]["stopReason"],
             json!("end_turn")
         );
+        let effort = peer.request(
+            "session/set_config_option",
+            json!({"sessionId": sid, "configId": "thinkingEffort", "value": "medium"}),
+        );
+        assert_eq!(effort["configOptions"][1]["currentValue"], json!("medium"));
+        assert_eq!(
+            peer.complete(&sid, "configured effort")["result"]["stopReason"],
+            json!("end_turn")
+        );
+        let request = srv.requests.lock().unwrap().last().unwrap().clone();
+        assert_eq!(request["reasoning"]["effort"], json!("medium"));
+        let error = peer.attempt(
+            "session/set_config_option",
+            json!({"sessionId": sid, "configId": "thinkingEffort", "value": "xhigh"}),
+        );
+        assert_eq!(error["error"]["code"], json!(-32602));
 
         for invalid in [json!(""), json!(" fixture/two"), json!(4)] {
             let error = peer.attempt(
@@ -2607,6 +2915,11 @@ mod tests {
         let error = peer.attempt(
             "session/set_config_option",
             json!({"sessionId": sid, "configId": "unsupported", "value": "fixture/two"}),
+        );
+        assert_eq!(error["error"]["code"], json!(-32602));
+        let error = peer.attempt(
+            "session/set_config_option",
+            json!({"sessionId": sid, "configId": "thinkingEffort", "value": "impossible"}),
         );
         assert_eq!(error["error"]["code"], json!(-32602));
         let error = peer.attempt(
@@ -2643,6 +2956,7 @@ mod tests {
             [
                 "fixture/current",
                 "fixture/two",
+                "fixture/one",
                 "fixture/one",
                 "fixture/two"
             ]
