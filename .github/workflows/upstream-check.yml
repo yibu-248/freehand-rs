@@ -1,0 +1,25 @@
+name: Upstream review signal
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [integration/windows-acp]
+  schedule:
+    - cron: "23 2 * * 1" # Mondays 10:23 Asia/Shanghai
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Test monitor logic (offline)
+        run: python -m unittest discover -s tests -p 'test_upstream_sources.py' -v
+      - name: Check official and Rust upstreams
+        run: python scripts/check_upstream_sources.py
