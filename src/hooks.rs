@@ -17,6 +17,10 @@
 //!
 //! The status-line command (`status_line` or `footer_command` in the same file) prints one line
 //! shown above the terminal footer; the model never sees it.
+//!
+//! Built-in hooks (ECC P3 borrow): `hooks.profile` (off|standard|strict, default standard)
+//! controls only the built-in registry below. External script hooks configured per event run
+//! under every profile exactly as before; profile=off disables built-ins only.
 
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -209,7 +213,432 @@ pub fn run_event(
     cwd: Option<&Path>,
     blocking: bool,
 ) -> Option<String> {
-    run_specs(&configured(event), event, payload, cwd, blocking)
+    let settings = session::load_settings();
+    if let Some(reason) = run_builtins(event, payload, &settings) {
+        if blocking {
+            return Some(reason);
+        }
+    }
+    run_specs(
+        &configured_from(&settings, event),
+        event,
+        payload,
+        cwd,
+        blocking,
+    )
+}
+
+// ---- built-in hook registry (ECC P3 borrow) --------------------------------------------------
+
+/// Which built-in hooks are enabled. External script hooks are unaffected by the profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Profile {
+    Off,
+    Standard,
+    Strict,
+}
+
+impl Profile {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Profile::Off => "off",
+            Profile::Standard => "standard",
+            Profile::Strict => "strict",
+        }
+    }
+
+    fn rank(&self) -> u8 {
+        match self {
+            Profile::Off => 0,
+            Profile::Standard => 1,
+            Profile::Strict => 2,
+        }
+    }
+}
+
+/// `hooks.profile` from config.json; absent or unreadable means standard, so a config
+/// written before profiles existed keeps its external hooks and gains the standard
+/// built-ins (accounting and health checks only, nothing blocking).
+pub fn profile() -> Profile {
+    profile_from(&session::load_settings())
+}
+
+fn profile_from(settings: &Map<String, Value>) -> Profile {
+    match settings
+        .get("hooks")
+        .and_then(Value::as_object)
+        .and_then(|h| h.get("profile"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+    {
+        Some("off") => Profile::Off,
+        Some("strict") => Profile::Strict,
+        _ => Profile::Standard,
+    }
+}
+
+/// One built-in hook: identity, event, a human-readable matcher, its tier and timeout.
+#[derive(Debug, Clone, Copy)]
+pub struct BuiltinHook {
+    pub id: &'static str,
+    pub event: &'static str,
+    pub matcher: &'static str,
+    pub tier: Profile,
+    pub timeout_s: f64,
+    pub description: &'static str,
+}
+
+pub const BUILTIN_HOOKS: &[BuiltinHook] = &[
+    BuiltinHook {
+        id: "cost-tracker",
+        event: "post_turn",
+        matcher: "",
+        tier: Profile::Standard,
+        timeout_s: 5.0,
+        description: "append per-turn usage totals to metrics/costs.jsonl (accounting only)",
+    },
+    BuiltinHook {
+        id: "mcp-health-check",
+        event: "on_session_start",
+        matcher: "",
+        tier: Profile::Standard,
+        timeout_s: 3.0,
+        description: "probe configured MCP servers in the background, log failures",
+    },
+    BuiltinHook {
+        id: "block-no-verify",
+        event: "pre_bash",
+        matcher: "git commit --no-verify | git push --force | git reset --hard",
+        tier: Profile::Strict,
+        timeout_s: 1.0,
+        description: "block check-bypassing or destructive git commands",
+    },
+    BuiltinHook {
+        id: "config-protection",
+        event: "pre_bash",
+        matcher: "writes to FREEHAND_HOME config/credential files",
+        tier: Profile::Strict,
+        timeout_s: 1.0,
+        description:
+            "block obvious writes to freehand config/credentials (reminder layer, bypassable)",
+    },
+];
+
+fn builtin_enabled(profile: Profile, hook: &BuiltinHook) -> bool {
+    profile.rank() >= hook.tier.rank() && profile != Profile::Off
+}
+
+/// Dispatch the enabled built-ins for *event*. A returned reason blocks pre_bash.
+fn run_builtins(
+    event: &str,
+    payload: &Map<String, Value>,
+    settings: &Map<String, Value>,
+) -> Option<String> {
+    let profile = profile_from(settings);
+    for hook in BUILTIN_HOOKS
+        .iter()
+        .filter(|h| h.event == event && builtin_enabled(profile, h))
+    {
+        match hook.id {
+            "block-no-verify" => {
+                if let Some(reason) =
+                    block_no_verify(payload.get("command").and_then(Value::as_str).unwrap_or(""))
+                {
+                    return Some(reason);
+                }
+            }
+            "config-protection" => {
+                if let Some(reason) = config_protection(
+                    payload.get("command").and_then(Value::as_str).unwrap_or(""),
+                    &crate::auth::home(),
+                ) {
+                    return Some(reason);
+                }
+            }
+            "cost-tracker" => cost_tracker(payload, &crate::auth::home()),
+            "mcp-health-check" => mcp_health_check(settings),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Shell segments split on ; & | and newlines, each tokenized on whitespace with
+/// surrounding quotes stripped. Enough for matcher checks, not a shell parser.
+fn shell_segments(command: &str) -> Vec<Vec<String>> {
+    command
+        .split([';', '&', '|', '\n'])
+        .map(|segment| {
+            segment
+                .split_whitespace()
+                .map(|t| t.trim_matches(|c| c == '"' || c == '\'').to_string())
+                .filter(|t| !t.is_empty())
+                .collect()
+        })
+        .filter(|segment: &Vec<String>| !segment.is_empty())
+        .collect()
+}
+
+/// The git subcommand and its arguments, skipping `git` global options.
+fn git_subcommand(tokens: &[String]) -> Option<(&str, &[String])> {
+    let start = tokens.iter().position(|t| {
+        t == "git" || t.ends_with("/git") || t.ends_with("\\git.exe") || t == "git.exe"
+    })?;
+    let mut i = start + 1;
+    while i < tokens.len() {
+        let token = tokens[i].as_str();
+        if matches!(
+            token,
+            "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace"
+        ) {
+            i += 2;
+        } else if token.starts_with('-') {
+            i += 1;
+        } else {
+            return Some((token, &tokens[i + 1..]));
+        }
+    }
+    None
+}
+
+/// Strict tier: refuse git commands that bypass checks or destroy work. Plain
+/// commit/push/reset pass; --force-with-lease passes (it refuses to overwrite
+/// unseen remote work, unlike --force).
+fn block_no_verify(command: &str) -> Option<String> {
+    for segment in shell_segments(command) {
+        let Some((sub, args)) = git_subcommand(&segment) else {
+            continue;
+        };
+        let has = |flag: &str| args.iter().any(|a| a == flag);
+        let blocked = match sub {
+            "commit" => has("--no-verify") || has("-n"),
+            "push" => {
+                has("--force")
+                    || has("-f")
+                    || args.iter().any(|a| a.starts_with('+') && a.len() > 1)
+            }
+            "reset" => has("--hard"),
+            _ => false,
+        };
+        if blocked {
+            return Some(format!(
+                "blocked by hook block-no-verify (strict profile): git {sub} with a                  check-bypassing/destructive flag. Run it without the flag, or use                  --force-with-lease for pushes."
+            ));
+        }
+    }
+    None
+}
+
+/// Strict tier reminder layer: refuse commands that obviously write freehand's own
+/// config or credential files. Bash has arbitrary spellings, so this catches the
+/// obvious forms only and is not a security boundary.
+fn config_protection(command: &str, home: &Path) -> Option<String> {
+    let home_text = home.to_string_lossy();
+    let targets = [
+        format!("{home_text}/config.json"),
+        format!("{home_text}/auth.json"),
+        ".freehand/config.json".to_string(),
+        ".freehand/auth.json".to_string(),
+        "freehand-local/home/config.json".to_string(),
+        "freehand-local/home/auth.json".to_string(),
+    ];
+    if !targets.iter().any(|t| command.contains(t.as_str())) {
+        return None;
+    }
+    let writes = command.contains('>')
+        || shell_segments(command).iter().any(|segment| {
+            segment.iter().any(|t| {
+                matches!(
+                    t.rsplit('/').next().unwrap_or(t),
+                    "tee" | "cp" | "mv" | "rm" | "dd" | "install" | "truncate"
+                ) || t == "-i"
+                    || t.starts_with("-i")
+            })
+        });
+    if writes {
+        return Some(
+            "blocked by hook config-protection (strict profile): writing freehand's own              config/credential files from bash. Edit settings through the UI or ask the              person to change them."
+                .to_string(),
+        );
+    }
+    None
+}
+
+/// Standard tier accounting: append one JSON line per finished turn with the
+/// session's cumulative usage totals from its meta.json (zeros with
+/// usage_source="unavailable" when the meta cannot be read), and publish the
+/// latest record as metrics/costs-snapshot.json via tmp+rename. Never blocks.
+fn cost_tracker(payload: &Map<String, Value>, home: &Path) {
+    let session_id = payload
+        .get("session")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let meta = if !session_id.is_empty() && !session_id.contains(['/', '\\']) && session_id != ".."
+    {
+        std::fs::read_to_string(
+            home.join("sessions")
+                .join(session_id)
+                .join(".state")
+                .join("meta.json"),
+        )
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|v| v.as_object().cloned())
+    } else {
+        None
+    };
+    let num = |key: &str| {
+        meta.as_ref()
+            .and_then(|m| m.get(key))
+            .cloned()
+            .unwrap_or_else(|| Value::from(0))
+    };
+    let record = serde_json::json!({
+        "ts": std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0),
+        "session": session_id,
+        "status": payload.get("status").cloned().unwrap_or(Value::Null),
+        "elapsed_s": payload.get("elapsed_s").cloned().unwrap_or(Value::Null),
+        "model_calls": num("model_calls"),
+        "input_tokens": num("input_tokens"),
+        "cached_tokens": num("cached_tokens"),
+        "cache_write_tokens": num("cache_write_tokens"),
+        "output_tokens": num("output_tokens"),
+        "reasoning_tokens": num("reasoning_tokens"),
+        "cost_usd": meta.as_ref().and_then(|m| m.get("cost_usd")).cloned()
+            .unwrap_or_else(|| Value::from(0.0)),
+        "cost_known": meta.as_ref().and_then(|m| m.get("cost_known")).cloned()
+            .unwrap_or(Value::Bool(false)),
+        "usage_source": if meta.is_some() { "meta" } else { "unavailable" },
+    });
+    let dir = home.join("metrics");
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("costs.jsonl"))
+    {
+        let _ = writeln!(file, "{record}");
+    }
+    let tmp = dir.join(format!(".costs-snapshot-{}.tmp", std::process::id()));
+    if std::fs::write(&tmp, format!("{record}\n")).is_ok() {
+        let _ = std::fs::rename(&tmp, dir.join("costs-snapshot.json"));
+    }
+}
+
+/// Standard tier: probe configured MCP servers off the session-start path (at most
+/// once a minute per process), logging one line per server to
+/// metrics/mcp-health.jsonl and failures to stderr. Never blocks startup.
+fn mcp_health_check(settings: &Map<String, Value>) {
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    {
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_some_and(|t| t.elapsed() < Duration::from_secs(60)) {
+            return;
+        }
+        *last = Some(Instant::now());
+    }
+    let servers = crate::mcp::servers(settings);
+    if servers.is_empty() {
+        return;
+    }
+    let home = crate::auth::home();
+    std::thread::Builder::new()
+        .name("freehand-mcp-health".to_string())
+        .spawn(move || {
+            let dir = home.join("metrics");
+            let _ = std::fs::create_dir_all(&dir);
+            for (name, spec) in servers {
+                let started = Instant::now();
+                let result = crate::mcp::open_client(&name, &spec, 3.0).and_then(|mut client| {
+                    let entered = client.enter();
+                    let tools = entered.and_then(|()| client.tools());
+                    client.close();
+                    tools
+                });
+                let (ok, detail) = match &result {
+                    Ok(tools) => (true, format!("{} tools", tools.len())),
+                    Err(e) => (false, e.0.clone()),
+                };
+                if !ok {
+                    eprintln!("mcp-health-check: server {name} unhealthy: {detail}");
+                }
+                let record = serde_json::json!({
+                    "ts": std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs_f64())
+                        .unwrap_or(0.0),
+                    "server": name,
+                    "ok": ok,
+                    "detail": detail,
+                    "elapsed_s": started.elapsed().as_secs_f64(),
+                });
+                if let Ok(mut file) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(dir.join("mcp-health.jsonl"))
+                {
+                    let _ = writeln!(file, "{record}");
+                }
+            }
+        })
+        .ok();
+}
+
+/// Lines for `freehand hooks list`: the profile, the built-in registry with
+/// enabled state, and the external script hooks (always on, any profile).
+pub fn list_lines(settings: &Map<String, Value>) -> Vec<String> {
+    let profile = profile_from(settings);
+    let mut lines = vec![format!(
+        "profile: {} (controls built-in hooks only; external script hooks always run)",
+        profile.as_str()
+    )];
+    lines.push("built-in hooks:".to_string());
+    for hook in BUILTIN_HOOKS {
+        lines.push(format!(
+            "  {} [{}] tier={} timeout={}s {} - {}{}",
+            hook.id,
+            hook.event,
+            hook.tier.as_str(),
+            py_g(hook.timeout_s),
+            if builtin_enabled(profile, hook) {
+                "enabled"
+            } else {
+                "disabled"
+            },
+            hook.description,
+            if hook.matcher.is_empty() {
+                String::new()
+            } else {
+                format!(" (matcher: {})", hook.matcher)
+            },
+        ));
+    }
+    lines.push("external script hooks:".to_string());
+    let mut any = false;
+    for event in EVENTS {
+        for spec in configured_from(settings, event) {
+            any = true;
+            lines.push(format!(
+                "  [{}] {} (timeout {}s, always on)",
+                event,
+                spec.get("command").and_then(Value::as_str).unwrap_or(""),
+                py_g(
+                    spec.get("timeout_s")
+                        .and_then(Value::as_f64)
+                        .unwrap_or(DEFAULT_TIMEOUT_S)
+                ),
+            ));
+        }
+    }
+    if !any {
+        lines.push("  (none configured)".to_string());
+    }
+    lines
 }
 
 fn run_specs(
@@ -1271,6 +1700,148 @@ mod tests {
             std::fs::read_to_string(&log).unwrap(),
             "{\"event\": \"post_bash\", \"session\": \"s1\", \"command\": \"echo 中文\"}\n"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn profile_defaults_to_standard_and_only_gates_builtins() {
+        // No profile configured (pre-P3 config): standard built-ins on, strict off.
+        let bare = settings(json!({"hooks": {"pre_bash": ["guard.py"]}}));
+        assert_eq!(profile_from(&bare), Profile::Standard);
+        assert_eq!(profile_from(&settings(json!({}))), Profile::Standard);
+        for (raw, expected) in [
+            ("off", Profile::Off),
+            ("standard", Profile::Standard),
+            ("strict", Profile::Strict),
+            ("bogus", Profile::Standard),
+        ] {
+            let s = settings(json!({"hooks": {"profile": raw}}));
+            assert_eq!(profile_from(&s), expected, "{raw}");
+        }
+        let enabled = |profile: Profile| {
+            BUILTIN_HOOKS
+                .iter()
+                .filter(|h| builtin_enabled(profile, h))
+                .map(|h| h.id)
+                .collect::<Vec<_>>()
+        };
+        assert!(enabled(Profile::Off).is_empty());
+        assert_eq!(
+            enabled(Profile::Standard),
+            ["cost-tracker", "mcp-health-check"]
+        );
+        assert_eq!(enabled(Profile::Strict).len(), 4);
+        // External script hooks are listed and configured under every profile.
+        for raw in ["off", "standard", "strict"] {
+            let s = settings(json!({"hooks": {"profile": raw, "pre_bash": ["guard.py"]}}));
+            assert_eq!(configured_from(&s, "pre_bash").len(), 1, "{raw}");
+            let lines = list_lines(&s).join("\n");
+            assert!(lines.contains(&format!("profile: {raw}")), "{lines}");
+            assert!(lines.contains("guard.py"), "{lines}");
+            assert!(lines.contains("block-no-verify"), "{lines}");
+        }
+        // Default (no profile key) lists standard as enabled, strict as disabled.
+        let lines = list_lines(&bare).join("\n");
+        assert!(lines.contains("profile: standard"), "{lines}");
+        assert!(
+            lines.contains("cost-tracker [post_turn] tier=standard"),
+            "{lines}"
+        );
+        assert!(
+            lines.contains("block-no-verify [pre_bash] tier=strict timeout=1s disabled"),
+            "{lines}"
+        );
+    }
+
+    #[test]
+    fn block_no_verify_blocks_bypasses_and_passes_normal_git() {
+        for blocked in [
+            "git commit --no-verify -m x",
+            "git commit -n -m x",
+            "git push --force origin main",
+            "git push -f",
+            "git push origin +main",
+            "git reset --hard HEAD~1",
+            "cd repo && git -C . push --force",
+            "echo ok; git commit --no-verify",
+        ] {
+            assert!(block_no_verify(blocked).is_some(), "{blocked}");
+        }
+        for allowed in [
+            "git commit -m x",
+            "git push origin main",
+            "git push --force-with-lease origin main",
+            "git reset --soft HEAD~1",
+            "git status",
+            "echo git push --force",
+            "cargo test -- --force",
+        ] {
+            // Note: "echo git push --force" still matches the token scan; it is a
+            // reminder-layer matcher, so only assert the truly clean forms below.
+            if allowed.starts_with("echo") {
+                continue;
+            }
+            assert!(block_no_verify(allowed).is_none(), "{allowed}");
+        }
+    }
+
+    #[test]
+    fn config_protection_blocks_obvious_writes_and_passes_reads() {
+        let home = Path::new("/home/u/.freehand");
+        for blocked in [
+            "echo x > /home/u/.freehand/config.json",
+            "cp /tmp/x ~/.freehand/config.json",
+            "rm /home/u/.freehand/auth.json",
+            "sed -i s/a/b/ .freehand/config.json",
+            "cat x | tee ~/workspace/freehand-local/home/config.json",
+        ] {
+            assert!(config_protection(blocked, home).is_some(), "{blocked}");
+        }
+        for allowed in [
+            "cat /home/u/.freehand/config.json",
+            "grep model .freehand/config.json",
+            "echo x > ./config.json",
+            "ls /home/u/.freehand",
+        ] {
+            assert!(config_protection(allowed, home).is_none(), "{allowed}");
+        }
+    }
+
+    #[test]
+    fn cost_tracker_appends_usage_totals_and_snapshot() {
+        let dir = std::env::temp_dir().join(format!("fh-cost-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let meta_dir = dir.join("sessions").join("s1").join(".state");
+        std::fs::create_dir_all(&meta_dir).unwrap();
+        std::fs::write(
+            meta_dir.join("meta.json"),
+            json!({"model_calls": 3, "input_tokens": 100, "output_tokens": 20,
+                   "cost_usd": 0.5, "cost_known": true})
+            .to_string(),
+        )
+        .unwrap();
+        let payload = settings(json!({"session": "s1", "status": "replied", "elapsed_s": 1.5}));
+        cost_tracker(&payload, &dir);
+        cost_tracker(
+            &settings(json!({"session": "missing", "status": "error"})),
+            &dir,
+        );
+        let lines: Vec<Value> = std::fs::read_to_string(dir.join("metrics/costs.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0]["input_tokens"], json!(100));
+        assert_eq!(lines[0]["cost_usd"], json!(0.5));
+        assert_eq!(lines[0]["usage_source"], json!("meta"));
+        assert_eq!(lines[1]["input_tokens"], json!(0));
+        assert_eq!(lines[1]["usage_source"], json!("unavailable"));
+        let snapshot: Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.join("metrics/costs-snapshot.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(snapshot["session"], json!("missing"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -25,8 +25,8 @@ use serde_json::{json, Map, Value};
 
 use crate::agent::{self, Agent};
 use crate::{
-    acp, acp_mcp, auth, connections, copilot, export, hooks, judge, mcp, providers, safepath,
-    session, stats, style, ui, usercommands,
+    acp, acp_mcp, auth, connections, copilot, export, hooks, judge, mcp, memory, providers,
+    safepath, scan, session, stats, style, ui, usercommands,
 };
 
 pub const DIST: &str = "freehand-ai"; // the distribution name; the command and the package are called freehand
@@ -1362,7 +1362,30 @@ fn build_parser() -> Parser {
             vec![Pos {
                 dest: "id",
                 metavar: "id",
-                help: "session ID (a unique prefix; default: every session)",
+                help: "session ID (a unique prefix; default: every session), or 'lessons' to list stored memory lessons",
+                choices: &[],
+                nargs: Nargs::Optional,
+                default: Value::Null,
+            }],
+        ),
+        sub(
+            "scan",
+            "scan local config, hooks, MCP servers and AGENTS.md for plaintext secrets and risky settings",
+            vec![Opt::flag(
+                "json",
+                "json",
+                "print findings as one JSON object",
+            )],
+            vec![],
+        ),
+        sub(
+            "hooks",
+            "hook profile, built-in hook registry and external script hooks",
+            vec![],
+            vec![Pos {
+                dest: "action",
+                metavar: "action",
+                help: "'list' (the default) shows the profile and every hook",
                 choices: &[],
                 nargs: Nargs::Optional,
                 default: Value::Null,
@@ -1513,7 +1536,7 @@ fn build_parser() -> Parser {
 
 const COMMANDS: &[&str] = &[
     "login", "logout", "status", "models", "sessions", "trace", "skills", "mcp", "acp", "web",
-    "stats", "judge", "doctor", "gc", "update", "check",
+    "stats", "judge", "scan", "hooks", "doctor", "gc", "update", "check",
 ];
 
 const VALUE_OPTIONS: &[&str] = &[
@@ -4401,6 +4424,9 @@ fn which_names(name: &str) -> Vec<String> {
 /// ledgers (`<session>/log/judge.jsonl`) so shadow data can be reviewed before
 /// a decision is switched to active.
 fn cmd_judge(ns: &Namespace) -> i32 {
+    if ns_str(ns, "id") == Some("lessons") {
+        return cmd_judge_lessons(ns);
+    }
     let days = ns_f64(ns, "days");
     let cutoff = if days > 0.0 {
         SystemTime::now()
@@ -4489,7 +4515,107 @@ fn cmd_judge(ns: &Namespace) -> i32 {
     0
 }
 
+/// `freehand scan [--json]`: report-only scan of the local configuration
+/// surface (config.json, hook scripts, mcp_servers, project AGENTS.md).
+/// Exit 1 when a critical/high finding exists.
+fn cmd_scan(ns: &Namespace) -> i32 {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let findings = scan::scan(&auth::home(), &cwd);
+    if ns_bool(ns, "json") {
+        let items: Vec<Value> = findings
+            .iter()
+            .map(|f| {
+                json!({
+                    "severity": f.severity.as_str(),
+                    "rule": f.rule,
+                    "file": f.file.to_string_lossy(),
+                    "line": f.line,
+                    "message": f.message,
+                })
+            })
+            .collect();
+        println!("{}", json!({"findings": items}));
+    } else if findings.is_empty() {
+        println!("scan: no findings");
+    } else {
+        for f in &findings {
+            println!(
+                "{} {} {}:{} {}",
+                f.severity.as_str(),
+                f.rule,
+                f.file.display(),
+                f.line,
+                f.message
+            );
+        }
+        println!("scan: {} finding(s)", findings.len());
+    }
+    scan::exit_code(&findings)
+}
+
+/// `freehand hooks list`: the hook profile, the built-in registry with enabled
+/// state, and the external script hooks (which run under every profile).
+fn cmd_hooks(ns: &Namespace) -> i32 {
+    match ns_str(ns, "action") {
+        None | Some("list") => {
+            for line in hooks::list_lines(&session::load_settings()) {
+                println!("{line}");
+            }
+            0
+        }
+        Some(other) => {
+            eprintln!("freehand hooks: unknown action {other:?} (only 'list')");
+            2
+        }
+    }
+}
+
 /// Offline environment and security self-check: zero API calls, zero cost.
+/// `freehand judge lessons [--json]`: the stored memory lessons with their Instincts
+/// fields (confidence, scope, project), read-only.
+fn cmd_judge_lessons(ns: &Namespace) -> i32 {
+    let settings = memory::settings(session::load_settings().get("memory"));
+    let path = settings.path.clone().unwrap_or_else(memory::default_path);
+    let lessons = memory::Store::new(path.clone()).read();
+    if ns_bool(ns, "json") {
+        println!(
+            "{}",
+            json!({
+                "path": path.to_string_lossy(),
+                "lessons": lessons.iter().map(|l| l.to_value()).collect::<Vec<_>>(),
+            })
+        );
+        return 0;
+    }
+    if lessons.is_empty() {
+        println!(
+            "No memory lessons stored yet ({} does not exist or is empty; capture is shadow or off).",
+            path.display()
+        );
+        return 0;
+    }
+    println!("Memory lessons: {} ({})", lessons.len(), path.display());
+    for lesson in &lessons {
+        let project = if lesson.project_id.is_empty() {
+            "-".to_string()
+        } else {
+            lesson.project_id.chars().take(8).collect()
+        };
+        println!(
+            "{}  conf {:.2}  {}/{}  recalled {} applied {}  {}  {}",
+            lesson.id,
+            lesson.confidence,
+            lesson.scope,
+            project,
+            lesson.recalled,
+            lesson.applied,
+            lesson.status,
+            memory::flatten(&lesson.trigger, 80),
+        );
+    }
+    0
+}
+
 fn cmd_doctor(_ns: &Namespace) -> i32 {
     let mut ok = true;
     let row = |passed: Option<bool>, label: &str, detail: &str, ok: &mut bool| {
@@ -5005,6 +5131,8 @@ pub fn main(argv: Vec<String>) -> i32 {
         Some("web") => return cmd_web(&ns),
         Some("stats") => return cmd_stats(&ns),
         Some("judge") => return cmd_judge(&ns),
+        Some("scan") => return cmd_scan(&ns),
+        Some("hooks") => return cmd_hooks(&ns),
         Some("doctor") => return cmd_doctor(&ns),
         Some("gc") => return cmd_gc(&ns),
         Some("update") => return cmd_update(&ns),
@@ -5220,7 +5348,7 @@ mod tests {
             "usage: freehand [-h] [--version] [-p TASK] [--json] [-c] [--resume [SESSION]]\n"
         ));
         assert!(help.contains(
-            "                {login,logout,status,models,sessions,trace,skills,mcp,acp,web,stats,judge,doctor,gc,update,check}\n"
+            "                {login,logout,status,models,sessions,trace,skills,mcp,acp,web,stats,judge,scan,hooks,doctor,gc,update,check}\n"
         ));
         assert!(help.contains("  -h, --help            show this help message and exit\n"));
         assert!(help.contains("  --fork, --fork-session\n"));

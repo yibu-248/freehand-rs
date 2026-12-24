@@ -1047,9 +1047,12 @@ struct SettingsLock {
 fn settings_lock() -> std::io::Result<SettingsLock> {
     let home = auth::home();
     std::fs::create_dir_all(&home)?;
+    // read+write, not append: LockFileEx needs GENERIC_READ/WRITE on Windows.
     let file = std::fs::OpenOptions::new()
         .create(true)
-        .append(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
         .open(home.join("config.lock"))?;
     let _ = osutil::lock_file(&file, true, true);
     Ok(SettingsLock { _file: file })
@@ -1110,16 +1113,29 @@ pub fn sync_connection(data: &mut Map<String, Value>) {
 /// those the service publishes, [] when it cannot be set, and every level but "none" when
 /// nothing is known (a gateway, say).
 pub fn model_efforts(config: &Map<String, Value>, model: Option<&str>) -> Vec<String> {
+    let default_name;
     let name = match model {
-        Some(model) => model.to_string(),
-        None => py_str(config.get("model")),
+        Some(model) => model,
+        None => {
+            default_name = py_str(config.get("model"));
+            default_name.as_str()
+        }
     };
-    let cached = modelmetadata::clean_efforts(models_cache().get("efforts"));
-    let found = modelmetadata::efforts(
-        &[&cached, modelmetadata::bundled_efforts()],
-        config.get("api_base"),
-        &name,
-    );
+    // Validate candidate strings lazily during lookup instead of deep-cleaning
+    // and allocating the entire cached effort catalog for every model row.
+    let cache = models_cache();
+    let found = match cache.get("efforts").and_then(Value::as_object) {
+        Some(cached) => modelmetadata::efforts(
+            &[cached, modelmetadata::bundled_efforts()],
+            config.get("api_base"),
+            name,
+        ),
+        None => modelmetadata::efforts(
+            &[modelmetadata::bundled_efforts()],
+            config.get("api_base"),
+            name,
+        ),
+    };
     match found {
         None => modelmetadata::DEFAULT_EFFORTS
             .iter()
@@ -1598,10 +1614,11 @@ pub fn credentials_problem(cfg: &Map<String, Value>) -> Result<Option<String>, S
     )))
 }
 
-pub fn models_cache() -> Map<String, Value> {
-    // Read on every state poll (model_efforts); cache by file stat.
-    use std::sync::Mutex;
-    type Cached = (PathBuf, u64, i128, Map<String, Value>);
+pub fn models_cache() -> std::sync::Arc<Map<String, Value>> {
+    // Read on every state poll (model_efforts); cache by file stat. Sharing the
+    // parsed map with Arc avoids deep-cloning every model row per caller.
+    use std::sync::{Arc, Mutex};
+    type Cached = (PathBuf, u64, i128, Arc<Map<String, Value>>);
     static CACHE: Mutex<Option<Cached>> = Mutex::new(None);
     let path = auth::home().join("models.json");
     let stat = std::fs::metadata(&path).ok().and_then(|m| {
@@ -1614,21 +1631,23 @@ pub fn models_cache() -> Map<String, Value> {
         if let Ok(cache) = CACHE.lock() {
             if let Some((cached_path, cached_len, cached_nanos, map)) = &*cache {
                 if *cached_path == path && *cached_len == len && *cached_nanos == nanos {
-                    return map.clone();
+                    return Arc::clone(map);
                 }
             }
         }
     }
-    let map = match crate::osutil::read_text(&path)
-        .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-    {
-        Some(Value::Object(map)) => map,
-        _ => Map::new(),
-    };
+    let map = Arc::new(
+        match crate::osutil::read_text(&path)
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        {
+            Some(Value::Object(map)) => map,
+            _ => Map::new(),
+        },
+    );
     if let Some((len, nanos)) = stat {
         if let Ok(mut cache) = CACHE.lock() {
-            *cache = Some((path, len, nanos, map.clone()));
+            *cache = Some((path, len, nanos, Arc::clone(&map)));
         }
     }
     map
@@ -1926,19 +1945,19 @@ pub fn models_stale() -> bool {
 }
 
 pub fn context_window(model: &str, cache: Option<&Map<String, Value>>) -> Option<i64> {
-    let known_owned;
+    let owned_cache;
     let known = match cache {
-        Some(cache) => cache,
+        Some(cache) => Some(cache),
         None => {
-            known_owned = models_cache()
-                .get("models")
-                .and_then(Value::as_object)
-                .cloned()
-                .unwrap_or_default();
-            &known_owned
+            owned_cache = models_cache();
+            owned_cache.get("models").and_then(Value::as_object)
         }
     };
-    let cached = modelmetadata::clean(known.get(model));
+    context_window_in(model, known)
+}
+
+fn context_window_in(model: &str, known: Option<&Map<String, Value>>) -> Option<i64> {
+    let cached = modelmetadata::clean(known.and_then(|models| models.get(model)));
     let bm = base_model(Some(&json!(model)));
     let table = |name: &str| {
         CONTEXT_WINDOWS
@@ -1966,26 +1985,22 @@ pub fn context_window(model: &str, cache: Option<&Map<String, Value>>) -> Option
 }
 
 pub fn model_metadata(model: &str, cache: Option<&Map<String, Value>>) -> Map<String, Value> {
-    let known_owned;
+    let owned_cache;
     let known = match cache {
-        Some(cache) => cache,
+        Some(cache) => Some(cache),
         None => {
-            known_owned = models_cache()
-                .get("models")
-                .and_then(Value::as_object)
-                .cloned()
-                .unwrap_or_default();
-            &known_owned
+            owned_cache = models_cache();
+            owned_cache.get("models").and_then(Value::as_object)
         }
     };
     let mut metadata = modelmetadata::lookup(model);
     if metadata.is_empty() {
         metadata = modelmetadata::lookup(&base_model(Some(&json!(model))));
     }
-    for (k, v) in modelmetadata::clean(known.get(model)) {
+    for (k, v) in modelmetadata::clean(known.and_then(|models| models.get(model))) {
         metadata.insert(k, v);
     }
-    if let Some(window) = context_window(model, Some(known)) {
+    if let Some(window) = context_window_in(model, known) {
         metadata.insert("context_window".into(), json!(window));
     }
     modelmetadata::clean_map(&metadata)
@@ -5206,5 +5221,29 @@ mod tests {
             std::fs::read_link(from.join("link.txt")).unwrap(),
             Path::new("real.txt")
         );
+    }
+
+    #[test]
+    fn models_cache_shares_unchanged_map_and_refreshes_on_file_change() {
+        let (_root, _guard) = home_root("models-arc-cache");
+        std::fs::create_dir_all(auth::home()).unwrap();
+        let path = auth::home().join("models.json");
+        std::fs::write(
+            &path,
+            r#"{"fetched": 10, "models": {"m": {"context_window": 100}}}"#,
+        )
+        .unwrap();
+        let first = models_cache();
+        let second = models_cache();
+        assert!(std::sync::Arc::ptr_eq(&first, &second));
+        assert_eq!(context_window("m", None), Some(100));
+        std::fs::write(
+            &path,
+            r#"{"fetched": 11, "models": {"m": {"context_window": 200}}}"#,
+        )
+        .unwrap();
+        let third = models_cache();
+        assert!(!std::sync::Arc::ptr_eq(&first, &third));
+        assert_eq!(context_window("m", None), Some(200));
     }
 }

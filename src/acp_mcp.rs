@@ -826,8 +826,11 @@ impl Broker {
     ) -> Result<Self, BrokerError> {
         let state = directory.join(".state");
         std::fs::create_dir_all(&state).map_err(|e| BrokerError::Other(e.to_string()))?;
+        // read+write, not append: LockFileEx needs GENERIC_READ/WRITE on Windows.
         let lease = std::fs::OpenOptions::new()
-            .append(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
             .create(true)
             .open(state.join("acp.lock"))
             .map_err(|e| BrokerError::Other(e.to_string()))?;

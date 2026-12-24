@@ -490,7 +490,7 @@ pub fn models_scope(cfg: &Map<String, Value>) -> String {
     // json.dumps(identity) with default separators, as Python spells it.
     let text = identity.to_string().replace(',', ", ").replace(':', ": ");
     let digest = Sha256::digest(text.as_bytes());
-    digest.iter().map(|b| format!("{b:02x}")).collect()
+    crate::osutil::hex_lower(&digest)
 }
 
 fn fetch_models(cfg: &Map<String, Value>) -> Result<Vec<String>, DiscoveryError> {

@@ -32,6 +32,8 @@ mod daemon;
 #[allow(dead_code)]
 mod export;
 #[allow(dead_code)]
+mod fold;
+#[allow(dead_code)]
 mod forget;
 #[allow(dead_code)]
 mod gitflow;
@@ -69,6 +71,8 @@ mod progress;
 mod providers;
 #[allow(dead_code)]
 mod safepath;
+#[allow(dead_code)]
+mod scan;
 #[allow(dead_code)]
 mod server;
 #[allow(dead_code)]

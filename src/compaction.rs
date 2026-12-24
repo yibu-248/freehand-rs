@@ -215,66 +215,111 @@ pub fn estimate_slice(items: &[Value]) -> i64 {
     (items.iter().map(chars).sum::<i64>() + 3) / 4
 }
 
-/// Python `json.dumps(value, ensure_ascii=False, sort_keys=True)` with the default separators
-/// (", ", ": "). Float formatting follows serde_json/ryu, which differs from Python's repr in
-/// exponent spelling (1e20 vs 1e+20); transcript values that reach a fingerprint are strings,
-/// ints and nulls in practice.
-fn dumps(value: &Value, out: &mut String) {
-    match value {
-        Value::Null => out.push_str("null"),
-        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-        Value::Number(n) => out.push_str(&n.to_string()),
-        Value::String(s) => {
-            out.push_str(&serde_json::to_string(s).expect("string serialization cannot fail"))
+/// Same as `estimate(&Value::String(text.to_string()))`, without copying `text`.
+pub fn estimate_text(text: &str) -> i64 {
+    (text.chars().count() as i64 + 3) / 4
+}
+
+/// Canonical JSON written directly to a sink. String serialization reuses a
+/// scratch buffer, so hashing never builds a full transcript `String` or deep-
+/// clones request values.
+trait CanonicalSink {
+    fn write(&mut self, bytes: &[u8]);
+
+    fn string(&mut self, value: &str);
+}
+
+struct Sha256Sink {
+    hasher: Sha256,
+    scratch: Vec<u8>,
+}
+
+impl Sha256Sink {
+    fn new() -> Self {
+        Self {
+            hasher: Sha256::new(),
+            scratch: Vec::new(),
         }
-        Value::Array(items) => dumps_array(items, out),
+    }
+
+    fn finish(self) -> String {
+        crate::osutil::hex_lower(&self.hasher.finalize())
+    }
+}
+
+impl CanonicalSink for Sha256Sink {
+    fn write(&mut self, bytes: &[u8]) {
+        Digest::update(&mut self.hasher, bytes);
+    }
+
+    fn string(&mut self, value: &str) {
+        // Same serializer/escaping as before, writing into a reused scratch
+        // buffer instead of allocating a fresh String for every string/key.
+        self.scratch.clear();
+        serde_json::to_writer(&mut self.scratch, value)
+            .expect("writing JSON into a Vec cannot fail");
+        Digest::update(&mut self.hasher, &self.scratch);
+    }
+}
+
+#[cfg(test)]
+impl CanonicalSink for String {
+    fn write(&mut self, bytes: &[u8]) {
+        self.push_str(std::str::from_utf8(bytes).expect("canonical JSON is UTF-8"));
+    }
+
+    fn string(&mut self, value: &str) {
+        self.push_str(&serde_json::to_string(value).expect("string serialization cannot fail"));
+    }
+}
+
+fn write_canonical(value: &Value, out: &mut impl CanonicalSink) {
+    match value {
+        Value::Null => out.write(b"null"),
+        Value::Bool(b) => out.write(if *b { b"true" } else { b"false" }),
+        Value::Number(n) => out.write(n.to_string().as_bytes()),
+        Value::String(s) => out.string(s),
+        Value::Array(items) => write_canonical_array(items, out),
         Value::Object(obj) => {
-            let mut keys: Vec<&String> = obj.keys().collect();
-            keys.sort();
-            out.push('{');
+            let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
+            keys.sort_unstable();
+            out.write(b"{");
             for (i, key) in keys.iter().enumerate() {
                 if i > 0 {
-                    out.push_str(", ");
+                    out.write(b", ");
                 }
-                out.push_str(
-                    &serde_json::to_string(key).expect("string serialization cannot fail"),
-                );
-                out.push_str(": ");
-                dumps(&obj[*key], out);
+                out.string(key);
+                out.write(b": ");
+                write_canonical(&obj[*key], out);
             }
-            out.push('}');
+            out.write(b"}");
         }
     }
 }
 
-fn dumps_array(items: &[Value], out: &mut String) {
-    out.push('[');
+fn write_canonical_array(items: &[Value], out: &mut impl CanonicalSink) {
+    out.write(b"[");
     for (i, item) in items.iter().enumerate() {
         if i > 0 {
-            out.push_str(", ");
+            out.write(b", ");
         }
-        dumps(item, out);
+        write_canonical(item, out);
     }
-    out.push(']');
+    out.write(b"]");
+}
+
+fn sha256_sink_hex(update: impl FnOnce(&mut Sha256Sink)) -> String {
+    let mut sink = Sha256Sink::new();
+    update(&mut sink);
+    sink.finish()
 }
 
 fn fingerprint_array(items: &[Value]) -> String {
-    let mut dumped = String::new();
-    dumps_array(items, &mut dumped);
-    hex_digest(dumped.as_bytes())
-}
-
-fn hex_digest(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    sha256_sink_hex(|out| write_canonical_array(items, out))
 }
 
 pub fn fingerprint(value: &Value) -> String {
-    let mut dumped = String::new();
-    dumps(value, &mut dumped);
-    hex_digest(dumped.as_bytes())
+    sha256_sink_hex(|out| write_canonical(value, out))
 }
 
 fn request_fingerprint(
@@ -283,12 +328,20 @@ fn request_fingerprint(
     prompt: &str,
     tools: &[Value],
 ) -> String {
-    fingerprint_array(&[
-        cfg.get("model").cloned().unwrap_or(Value::Null),
-        Value::String(provider_name.into()),
-        Value::String(prompt.into()),
-        Value::Array(tools.to_vec()),
-    ])
+    sha256_sink_hex(|out| {
+        out.write(b"[");
+        match cfg.get("model") {
+            Some(model) => write_canonical(model, out),
+            None => out.write(b"null"),
+        }
+        out.write(b", ");
+        out.string(provider_name);
+        out.write(b", ");
+        out.string(prompt);
+        out.write(b", ");
+        write_canonical_array(tools, out);
+        out.write(b"]");
+    })
 }
 
 pub fn usage_checkpoint(
@@ -332,17 +385,21 @@ pub fn context_tokens(
         if tokens > 0 {
             if let Some(count) = count.filter(|c| *c as usize <= items.len()) {
                 let count = count as usize;
-                let prefix_ok = baseline.get("prefix").and_then(Value::as_str)
-                    == Some(fingerprint_array(&items[..count]).as_str());
+                // Request settings/tools are much smaller than history and change more often;
+                // check them first so an invalid request hash skips hashing the whole prefix.
                 let request_ok = baseline.get("request").and_then(Value::as_str)
                     == Some(request_fingerprint(cfg, provider_name, prompt, tools).as_str());
-                if prefix_ok && request_ok {
-                    return tokens + estimate_slice(&items[count..]);
+                if request_ok {
+                    let prefix_ok = baseline.get("prefix").and_then(Value::as_str)
+                        == Some(fingerprint_array(&items[..count]).as_str());
+                    if prefix_ok {
+                        return tokens + estimate_slice(&items[count..]);
+                    }
                 }
             }
         }
     }
-    estimate(&Value::String(prompt.into())) + estimate_slice(tools) + estimate_slice(items)
+    estimate_text(prompt) + estimate_slice(tools) + estimate_slice(items)
 }
 
 fn field<'a>(item: &'a Value, key: &str) -> Option<&'a Value> {
@@ -852,12 +909,180 @@ mod tests {
         assert_eq!(estimate(&json!("你好世界")), 1);
     }
 
+    // Original serializer retained in tests as an independent byte-for-byte oracle.
+    fn legacy_dumps(value: &Value) -> String {
+        fn write(value: &Value, out: &mut String) {
+            match value {
+                Value::Null => out.push_str("null"),
+                Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+                Value::Number(n) => out.push_str(&n.to_string()),
+                Value::String(s) => out.push_str(&serde_json::to_string(s).unwrap()),
+                Value::Array(items) => {
+                    out.push('[');
+                    for (i, item) in items.iter().enumerate() {
+                        if i > 0 {
+                            out.push_str(", ");
+                        }
+                        write(item, out);
+                    }
+                    out.push(']');
+                }
+                Value::Object(obj) => {
+                    let mut keys: Vec<&String> = obj.keys().collect();
+                    keys.sort();
+                    out.push('{');
+                    for (i, key) in keys.iter().enumerate() {
+                        if i > 0 {
+                            out.push_str(", ");
+                        }
+                        out.push_str(&serde_json::to_string(key).unwrap());
+                        out.push_str(": ");
+                        write(&obj[*key], out);
+                    }
+                    out.push('}');
+                }
+            }
+        }
+        let mut out = String::new();
+        write(value, &mut out);
+        out
+    }
+
+    fn legacy_hash(text: &str) -> String {
+        format!("{:x}", Sha256::digest(text.as_bytes()))
+    }
+
+    #[test]
+    fn streaming_fingerprints_match_legacy_serializer_across_edge_values() {
+        let controls: String = (0u8..=31).map(char::from).collect();
+        let special: String = [0u32, 8, 9, 10, 12, 13, 34, 92, 31, 0x3b1, 0x1f680]
+            .iter()
+            .map(|&code| char::from_u32(code).unwrap())
+            .collect();
+        let long = format!("{}{}{}", special.repeat(2_000), "α🚀", controls);
+        let values = [
+            Value::Null,
+            json!(true),
+            json!(-12.5e30),
+            json!(-0.0),
+            json!(""),
+            json!(controls),
+            json!(long),
+            json!([]),
+            json!({}),
+            json!({"z": [1, true, null, "é🚀"], "a": {"b": 2, "a": 1}}),
+            json!({"image": {"type": "input_image", "data": "abc"}}),
+        ];
+        for value in &values {
+            let expected_text = legacy_dumps(value);
+            let mut streamed = String::new();
+            write_canonical(value, &mut streamed);
+            assert_eq!(streamed, expected_text);
+            assert_eq!(fingerprint(value), legacy_hash(&expected_text));
+
+            let arr = json!([value, value]);
+            let arr = arr.as_array().unwrap();
+            assert_eq!(
+                fingerprint_array(arr),
+                legacy_hash(&legacy_dumps(&Value::Array(arr.clone())))
+            );
+        }
+
+        let items = vec![
+            json!({"role": "user", "content": long.clone()}),
+            json!({"role": "assistant", "content": "ok 🚀"}),
+            json!({"type": "function_call", "call_id": "c1", "arguments": json!({"a": 1}).to_string()}),
+        ];
+        let tools = vec![
+            json!({"name": "bash", "description": "run tools", "parameters": {"type": "object"}}),
+        ];
+        let cfg = map(json!({"model": "môdel-1"}));
+        let prompt = format!("system {controls}🚀");
+        let expected_request = legacy_dumps(&json!([
+            cfg.get("model").cloned().unwrap_or(Value::Null),
+            Value::String("provider-x".into()),
+            Value::String(prompt.clone()),
+            Value::Array(tools.clone()),
+        ]));
+        assert_eq!(
+            request_fingerprint(&cfg, "provider-x", &prompt, &tools),
+            legacy_hash(&expected_request)
+        );
+
+        let valid = usage_checkpoint(&items[..2], &cfg, "provider-x", &prompt, &tools);
+        let metas = vec![
+            Map::from_iter([("compaction_usage".into(), valid.clone())]),
+            Map::new(),
+            map(
+                json!({"compaction_usage": {"count": 99, "tokens": 10, "prefix": "x", "request": "y"}}),
+            ),
+            map(json!({"compaction_usage": {"count": 1, "tokens": 0}})),
+            map(
+                json!({"compaction_usage": {"count": 2, "tokens": 500, "prefix": "bad", "request": "bad"}}),
+            ),
+        ];
+        let mut changed_cfg = cfg.clone();
+        changed_cfg.insert("model".into(), json!("other"));
+        for meta in &metas {
+            let actual = context_tokens(&items, &cfg, "provider-x", &prompt, &tools, meta);
+            let expected =
+                if let Some(base) = meta.get("compaction_usage").and_then(Value::as_object) {
+                    let tokens = base.get("tokens").and_then(Value::as_i64).unwrap_or(0);
+                    let count = base
+                        .get("count")
+                        .and_then(Value::as_u64)
+                        .filter(|c| *c as usize <= items.len());
+                    if tokens > 0 {
+                        if let Some(c) = count {
+                            let c = c as usize;
+                            let p_ok = base.get("prefix").and_then(Value::as_str)
+                                == Some(
+                                    legacy_hash(&legacy_dumps(&Value::Array(items[..c].to_vec())))
+                                        .as_str(),
+                                );
+                            let r_ok = base.get("request").and_then(Value::as_str)
+                                == Some(
+                                    legacy_hash(&legacy_dumps(&json!([
+                                        cfg.get("model").cloned().unwrap_or(Value::Null),
+                                        "provider-x",
+                                        prompt,
+                                        tools
+                                    ])))
+                                    .as_str(),
+                                );
+                            if p_ok && r_ok {
+                                Some(tokens + estimate_slice(&items[c..]))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+                .unwrap_or_else(|| {
+                    estimate_text(&prompt) + estimate_slice(&tools) + estimate_slice(&items)
+                });
+            assert_eq!(actual, expected);
+        }
+        let meta = Map::from_iter([("compaction_usage".into(), valid)]);
+        assert_eq!(
+            context_tokens(&items, &changed_cfg, "provider-x", &prompt, &tools, &meta),
+            estimate_text(&prompt) + estimate_slice(&tools) + estimate_slice(&items)
+        );
+        assert_eq!(estimate_text(&long), estimate(&Value::String(long)));
+    }
+
     #[test]
     fn fingerprint_matches_python_json_dumps() {
         // sha256 of '{"a": 1, "b": [true, null]}' (sorted keys, ", " / ": " separators).
         let value = json!({"b": [true, null], "a": 1});
         let mut dumped = String::new();
-        dumps(&value, &mut dumped);
+        write_canonical(&value, &mut dumped);
         assert_eq!(dumped, "{\"a\": 1, \"b\": [true, null]}");
         assert_eq!(
             fingerprint(&value),
@@ -866,7 +1091,7 @@ mod tests {
         assert_eq!(fingerprint(&json!("x")).len(), 64);
         // ensure_ascii=False: non-ASCII stays raw, control characters are escaped.
         let mut dumped = String::new();
-        dumps(&json!("你\n好"), &mut dumped);
+        write_canonical(&json!("你\n好"), &mut dumped);
         assert_eq!(dumped, "\"你\\n好\"");
     }
 

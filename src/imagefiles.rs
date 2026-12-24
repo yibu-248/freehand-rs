@@ -483,48 +483,50 @@ fn replace(
         provider: &str,
         convert: &mut dyn FnMut(&str) -> Result<Option<String>, String>,
     ) -> Option<Value> {
-        let mut changed = false;
-        let new: Vec<Value> = content
-            .iter()
-            .map(|b| match part(b, provider, convert) {
-                Some(v) => {
-                    changed = true;
-                    v
-                }
-                None => b.clone(),
-            })
-            .collect();
-        if !changed {
+        // Collect replacements only; unchanged blocks are cloned solely when a
+        // sibling changed, so an untouched message costs no deep clone.
+        let replaced: Vec<Option<Value>> =
+            content.iter().map(|b| part(b, provider, convert)).collect();
+        if replaced.iter().all(Option::is_none) {
             return None;
         }
+        let new: Vec<Value> = content
+            .iter()
+            .zip(replaced)
+            .map(|(b, v)| v.unwrap_or_else(|| b.clone()))
+            .collect();
         let mut obj = item.as_object().cloned().unwrap_or_default();
         obj.insert("content".into(), Value::Array(new));
         Some(Value::Object(obj))
     }
 
     // Never interpret a path in free text, an assistant response, or a tool's arguments as an attachment.
-    let mut changed = false;
-    let result: Vec<Value> = items
+    // Replacements only: the common no-image request must not deep-clone the
+    // whole transcript just to discover nothing changed.
+    let replaced: Vec<Option<Value>> = items
         .iter()
         .map(|m| {
             let user_list = get(m, "role").and_then(Value::as_str) == Some("user")
                 && matches!(get(m, "content"), Some(Value::Array(_)));
             if !user_list {
-                return m.clone();
+                return None;
             }
             let Some(Value::Array(content)) = get(m, "content") else {
-                return m.clone();
+                return None;
             };
-            match message(m, content, provider, convert) {
-                Some(v) => {
-                    changed = true;
-                    v
-                }
-                None => m.clone(),
-            }
+            message(m, content, provider, convert)
         })
         .collect();
-    changed.then_some(result)
+    if replaced.iter().all(Option::is_none) {
+        return None;
+    }
+    Some(
+        items
+            .iter()
+            .zip(replaced)
+            .map(|(m, v)| v.unwrap_or_else(|| m.clone()))
+            .collect(),
+    )
 }
 
 /// Freeze local attachments into `<session>/image-blobs/`, leaving `freehand-image:<digest>`
@@ -584,7 +586,13 @@ fn has_scheme(url: &str) -> bool {
 
 /// Expand `freehand-image:` references to data URLs for one request; the transcript keeps
 /// the short reference. A damaged or missing snapshot becomes a text note, not a failure.
-pub fn outgoing(items: &[Value], provider: &str, home: &Path) -> Vec<Value> {
+/// Borrowed when nothing expands, so a text-only request reuses the transcript
+/// slice instead of deep-cloning it into the body builders.
+pub fn outgoing<'a>(
+    items: &'a [Value],
+    provider: &str,
+    home: &Path,
+) -> std::borrow::Cow<'a, [Value]> {
     let mut encoded: HashMap<String, String> = HashMap::new();
     let mut expand = |url: &str| -> Result<Option<String>, String> {
         if !url.starts_with(PREFIX) {
@@ -612,7 +620,10 @@ pub fn outgoing(items: &[Value], provider: &str, home: &Path) -> Vec<Value> {
         encoded.insert(url.to_string(), value.clone());
         Ok(Some(value))
     };
-    replace(items, provider, &mut expand).unwrap_or_else(|| items.to_vec())
+    match replace(items, provider, &mut expand) {
+        Some(expanded) => std::borrow::Cow::Owned(expanded),
+        None => std::borrow::Cow::Borrowed(items),
+    }
 }
 
 #[cfg(test)]
@@ -988,5 +999,47 @@ mod tests {
                 .unwrap()
                 .contains("image not sent"));
         }
+    }
+
+    #[test]
+    fn outgoing_borrows_a_text_only_transcript_byte_for_byte() {
+        let (home, _work) = dirs("borrowed");
+        // Escapes, unicode, a nested tool result and cache_control: the wire
+        // bytes must be exactly the transcript's, with no clone in between.
+        let items = vec![
+            json!({"role": "user", "content": [
+                {"type": "text", "text": "quote \" backslash \\ newline\n tab\t 中文 🎉",
+                 "cache_control": {"type": "ephemeral"}},
+                {"type": "tool_result", "tool_use_id": "t1", "content": [
+                    {"type": "text", "text": "nested \"result\" \\ / "}]},
+            ]}),
+            json!({"role": "assistant", "content": "plain string content"}),
+            json!({"role": "tool", "content": "x".repeat(4096)}),
+        ];
+        for provider in ["openai-chat", "openai-responses", "anthropic", "copilot"] {
+            let wire = outgoing(&items, provider, &home);
+            assert!(
+                matches!(wire, std::borrow::Cow::Borrowed(_)),
+                "{provider} cloned a text-only transcript"
+            );
+            assert_eq!(
+                serde_json::to_string(&wire).unwrap(),
+                serde_json::to_string(&items).unwrap(),
+                "{provider} wire bytes differ"
+            );
+        }
+        // A damaged snapshot reference still expands (owned) to the note,
+        // leaving sibling items identical.
+        let damaged = user(vec![
+            json!({"type": "text", "text": "keep \"me\""}),
+            picture(&format!("{PREFIX}{}", "0".repeat(64))),
+        ]);
+        let wire = outgoing(&damaged, "openai-chat", &home);
+        assert!(matches!(wire, std::borrow::Cow::Owned(_)));
+        assert_eq!(wire[0]["content"][0], damaged[0]["content"][0]);
+        assert!(wire[0]["content"][1]["text"]
+            .as_str()
+            .unwrap()
+            .contains("image not sent"));
     }
 }

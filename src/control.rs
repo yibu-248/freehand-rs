@@ -1390,7 +1390,7 @@ fn uuid_hex() -> String {
     }
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    crate::osutil::hex_lower(&bytes)
 }
 
 impl Controller {

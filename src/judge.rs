@@ -30,6 +30,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::io::Write;
 use std::path::Path;
 
+use crate::fold;
 use crate::forget;
 use crate::testlog;
 use crate::turngate;
@@ -42,6 +43,14 @@ pub const COMPLETION: &str = "turn.completion";
 pub const CONTINUE: &str = "turn.continue";
 /// The decision that replaces old bash results with tombstones in the outgoing request.
 pub const FORGET: &str = "context.forget";
+/// The decision that suggests compacting at a logical boundary before the hard threshold.
+pub const COMPACT_SUGGEST: &str = "compact.suggest";
+/// The decision that accounts foldable old ranges (billion-context borrow P0).
+/// Shadow-only for now: no fold tool exists yet (P2 needs a wording
+/// exception), so `active` records the same would-nudge rows and applies
+/// nothing. Absent from `defaults()` like `compact.suggest`, so it follows
+/// the configured `default` mode.
+pub const FOLD: &str = "context.fold";
 /// The decision that keeps a user correction/standing preference as a reusable lesson.
 pub const MEMORY_CAPTURE: &str = "memory.capture";
 /// The decision that selects stored lessons to bring into the current turn.
@@ -605,12 +614,19 @@ pub struct ForgetGate {
     pub candidates: Vec<forget::Candidate>,
     pub original_chars: usize,
     pub saved_chars: usize,
+    /// CCR entry-storage candidates (any tool, size-gated), disjoint from
+    /// `candidates`: a result selected for storage is not also tombstoned.
+    pub ccr_candidates: Vec<forget::Candidate>,
+    pub ccr_saved_chars: usize,
 }
 
-/// Decide which old bash results to tombstone in the outgoing request. `off` does nothing;
-/// `shadow` runs the same rules as `active` and records what would happen without changing the
-/// request. `remembered` are call ids already forgotten by earlier active requests; they stay
-/// selected even when usage or age no longer crosses the rules thresholds.
+/// Decide which results to shrink in the outgoing request: old bash results
+/// become tombstones (age/usage-gated) and large results from any tool
+/// become CCR stored placeholders (size-gated at entry). `off` does nothing;
+/// `shadow` runs the same rules as `active` and records what would happen
+/// without changing the request or writing archives. `remembered` /
+/// `remembered_ccr` are call ids already shrunk by earlier active requests;
+/// they stay selected even when the rules thresholds no longer cross.
 pub fn context_forget(
     mode: Mode,
     items: &[Value],
@@ -618,10 +634,13 @@ pub fn context_forget(
     context_window: Option<i64>,
     compaction_threshold: Option<i64>,
     remembered: &HashSet<String>,
+    remembered_ccr: &HashSet<String>,
 ) -> Option<ForgetGate> {
     if mode == Mode::Off {
         return None;
     }
+    let ccr_candidates = forget::analyze_ccr(items, remembered_ccr);
+    let ccr_ids: HashSet<&str> = ccr_candidates.iter().map(|c| c.call_id.as_str()).collect();
     let analysis = forget::analyze(
         items,
         last_context_tokens,
@@ -629,7 +648,15 @@ pub fn context_forget(
         compaction_threshold,
         remembered,
     );
-    let (outcome, applied) = if analysis.candidates.is_empty() {
+    let candidates: Vec<forget::Candidate> = analysis
+        .candidates
+        .into_iter()
+        .filter(|c| !ccr_ids.contains(c.call_id.as_str()))
+        .collect();
+    let original_chars = candidates.iter().map(|c| c.original_chars).sum();
+    let saved_chars = candidates.iter().map(|c| c.saved_chars).sum();
+    let ccr_saved_chars = ccr_candidates.iter().map(|c| c.saved_chars).sum();
+    let (outcome, applied) = if candidates.is_empty() && ccr_candidates.is_empty() {
         (analysis.reason, false)
     } else if mode == Mode::Active {
         ("applied", true)
@@ -642,9 +669,192 @@ pub fn context_forget(
         applied,
         reason: analysis.reason,
         usage_percent: analysis.usage_percent,
-        candidates: analysis.candidates,
-        original_chars: analysis.original_chars,
-        saved_chars: analysis.saved_chars,
+        candidates,
+        original_chars,
+        saved_chars,
+        ccr_candidates,
+        ccr_saved_chars,
+    })
+}
+
+/// `compact.suggest` triggers at this share of the compaction threshold (or, without
+/// compaction configured, of the context window): late enough to matter, early enough
+/// that a logical boundary can still be chosen before compaction fires mid-task.
+pub const COMPACT_SUGGEST_PERCENT: i64 = 85;
+/// Below-threshold rows are only ledgered once usage crosses this share, so the ledger
+/// is not filled with a row per model call for most of a session's life.
+pub const COMPACT_SUGGEST_LEDGER_PERCENT: i64 = 50;
+/// Context growth required before suggesting again after a size-triggered suggestion.
+pub const COMPACT_SUGGEST_REMIND_TOKENS: i64 = 60_000;
+/// Tool-call signal: first suggestion at this many calls in the session, then every
+/// `COMPACT_SUGGEST_TOOL_STEP` more.
+pub const COMPACT_SUGGEST_TOOL_CALLS: i64 = 50;
+pub const COMPACT_SUGGEST_TOOL_STEP: i64 = 25;
+
+/// In-session reminder state for `compact.suggest`. Not persisted: a restart resets
+/// the reminder spacing, which at worst repeats one suggestion.
+#[derive(Debug, Clone, Default)]
+pub struct CompactSuggestState {
+    pub last_suggested_tokens: Option<i64>,
+    pub last_suggested_tool_calls: Option<i64>,
+}
+
+/// The outcome of the compact-suggest decision for one outgoing request.
+#[derive(Debug, Clone)]
+pub struct CompactSuggestGate {
+    pub mode: Mode,
+    /// "applied" (active, note injected), "would-suggest" (shadow),
+    /// "below-threshold", or "suppressed-reminder-interval".
+    pub outcome: &'static str,
+    pub applied: bool,
+    /// Whether this evaluation should write a ledger row. Below-threshold rows are
+    /// only recorded past `COMPACT_SUGGEST_LEDGER_PERCENT`; suppressed reminders
+    /// are not recorded at all.
+    pub record: bool,
+    /// "size", "tool-count", "both", or "none".
+    pub signal: &'static str,
+    pub context_tokens: i64,
+    /// The compaction threshold in effect, if compaction is configured.
+    pub compaction_threshold: Option<i64>,
+    /// The token count at which the size signal fires (85% of the compaction
+    /// threshold, or of the context window without compaction).
+    pub suggest_threshold: Option<i64>,
+    /// Tokens left before the compaction threshold (or window); negative past it.
+    pub headroom: Option<i64>,
+    pub tool_calls: i64,
+}
+
+/// Decide whether to suggest compacting now. Deterministic, no model call: the size
+/// signal fires at 85% of the compaction threshold (context window as fallback, no
+/// base means no size signal), the tool-count signal at 50 calls then every 25 more.
+/// Re-suggestions are spaced by 60k tokens of growth (size) or the tool step.
+/// `shadow` records what would happen without injecting anything.
+pub fn compact_suggest(
+    mode: Mode,
+    state: &mut CompactSuggestState,
+    context_tokens: i64,
+    compaction_threshold: Option<i64>,
+    context_window: Option<i64>,
+    tool_calls: i64,
+) -> Option<CompactSuggestGate> {
+    if mode == Mode::Off {
+        return None;
+    }
+    let tokens = context_tokens.max(0);
+    let calls = tool_calls.max(0);
+    let base = compaction_threshold
+        .filter(|t| *t > 0)
+        .or_else(|| context_window.filter(|w| *w > 0));
+    let suggest_threshold = base.map(|b| b * COMPACT_SUGGEST_PERCENT / 100);
+    let size_hit = suggest_threshold.is_some_and(|t| tokens >= t);
+    let size_fresh = size_hit
+        && state
+            .last_suggested_tokens
+            .is_none_or(|last| tokens >= last + COMPACT_SUGGEST_REMIND_TOKENS);
+    let tool_hit = calls >= COMPACT_SUGGEST_TOOL_CALLS
+        && state
+            .last_suggested_tool_calls
+            .is_none_or(|last| calls >= last + COMPACT_SUGGEST_TOOL_STEP);
+    let signal = match (size_fresh, tool_hit) {
+        (true, true) => "both",
+        (true, false) => "size",
+        (false, true) => "tool-count",
+        (false, false) => "none",
+    };
+    let (outcome, applied, record) = if signal != "none" {
+        state.last_suggested_tokens = Some(tokens);
+        if tool_hit {
+            state.last_suggested_tool_calls = Some(calls);
+        }
+        if mode == Mode::Active {
+            ("applied", true, true)
+        } else {
+            ("would-suggest", false, true)
+        }
+    } else if size_hit {
+        // Past the suggest point but inside the reminder spacing: stay quiet.
+        ("suppressed-reminder-interval", false, false)
+    } else {
+        let record = base.is_some_and(|b| tokens * 100 >= b * COMPACT_SUGGEST_LEDGER_PERCENT);
+        ("below-threshold", false, record)
+    };
+    Some(CompactSuggestGate {
+        mode,
+        outcome,
+        applied,
+        record,
+        signal,
+        context_tokens: tokens,
+        compaction_threshold: compaction_threshold.filter(|t| *t > 0),
+        suggest_threshold,
+        headroom: base.map(|b| b - tokens),
+        tool_calls: calls,
+    })
+}
+
+/// In-session accounting state for `context.fold`. Not persisted: a restart
+/// resets the growth baseline, which at worst repeats one ledger row.
+#[derive(Debug, Clone, Default)]
+pub struct FoldState {
+    pub last_recorded_tokens: Option<i64>,
+}
+
+/// The outcome of the context-fold accounting decision for one request.
+#[derive(Debug, Clone)]
+pub struct FoldGate {
+    pub mode: Mode,
+    /// "would-nudge" (a foldable range exists), "no-candidates", or
+    /// "below-growth-step" (not enough growth since the last row).
+    pub outcome: &'static str,
+    /// Always false in P0: no fold tool is offered, nothing is injected.
+    pub applied: bool,
+    pub record: bool,
+    pub context_tokens: i64,
+    pub analysis: fold::Analysis,
+}
+
+/// Account what a model-driven fold could save, on a growth trigger: one row
+/// per `fold::GROWTH_STEP_TOKENS` of context growth (the nudge cadence the
+/// mechanism would use), never per model call. Deterministic, no model call,
+/// no model-visible change in any mode.
+pub fn context_fold(
+    mode: Mode,
+    state: &mut FoldState,
+    items: &[Value],
+    context_tokens: i64,
+) -> Option<FoldGate> {
+    if mode == Mode::Off {
+        return None;
+    }
+    let tokens = context_tokens.max(0);
+    let due = tokens >= fold::GROWTH_STEP_TOKENS
+        && state
+            .last_recorded_tokens
+            .is_none_or(|last| tokens >= last + fold::GROWTH_STEP_TOKENS);
+    if !due {
+        return Some(FoldGate {
+            mode,
+            outcome: "below-growth-step",
+            applied: false,
+            record: false,
+            context_tokens: tokens,
+            analysis: fold::analyze(&[]),
+        });
+    }
+    state.last_recorded_tokens = Some(tokens);
+    let analysis = fold::analyze(items);
+    let outcome = if analysis.would_save_tokens > 0 {
+        "would-nudge"
+    } else {
+        "no-candidates"
+    };
+    Some(FoldGate {
+        mode,
+        outcome,
+        applied: false,
+        record: true,
+        context_tokens: tokens,
+        analysis,
     })
 }
 
@@ -739,6 +949,7 @@ mod tests {
         assert_eq!(mode_for(Some(&d), COMPLETION), Mode::Off);
         assert_eq!(mode_for(Some(&d), CONTINUE), Mode::Off);
         assert_eq!(mode_for(Some(&d), FORGET), Mode::Off);
+        assert_eq!(mode_for(Some(&d), COMPACT_SUGGEST), Mode::Off);
         assert_eq!(mode_for(Some(&d), "some.other"), Mode::Off);
         assert_eq!(mode_for(None, TEST_LOG), Mode::Off);
         assert_eq!(d["thresholds"]["no"], json!(0.2));
@@ -987,16 +1198,41 @@ mod tests {
                    "content": [{"type": "input_text", "text": "two"}]}),
         ];
         let remembered = HashSet::new();
-        assert!(context_forget(Mode::Off, &items, 7500, Some(10000), None, &remembered).is_none());
+        assert!(context_forget(
+            Mode::Off,
+            &items,
+            7500,
+            Some(10000),
+            None,
+            &remembered,
+            &remembered
+        )
+        .is_none());
 
-        let below =
-            context_forget(Mode::Shadow, &items, 7000, Some(10000), None, &remembered).unwrap();
+        let below = context_forget(
+            Mode::Shadow,
+            &items,
+            7000,
+            Some(10000),
+            None,
+            &remembered,
+            &remembered,
+        )
+        .unwrap();
         assert_eq!(below.outcome, "below-usage-threshold");
         assert!(!below.applied);
         assert!(below.candidates.is_empty());
 
-        let shadow =
-            context_forget(Mode::Shadow, &items, 7500, Some(10000), None, &remembered).unwrap();
+        let shadow = context_forget(
+            Mode::Shadow,
+            &items,
+            7500,
+            Some(10000),
+            None,
+            &remembered,
+            &remembered,
+        )
+        .unwrap();
         assert_eq!(shadow.outcome, "would-forget");
         assert!(!shadow.applied);
         assert_eq!(shadow.reason, "old-tool-results");
@@ -1005,10 +1241,125 @@ mod tests {
         assert_eq!(shadow.original_chars, 6100);
         assert!(shadow.saved_chars > 0);
 
-        let active =
-            context_forget(Mode::Active, &items, 7500, Some(10000), None, &remembered).unwrap();
+        let active = context_forget(
+            Mode::Active,
+            &items,
+            7500,
+            Some(10000),
+            None,
+            &remembered,
+            &remembered,
+        )
+        .unwrap();
         assert_eq!(active.outcome, "applied");
         assert!(active.applied);
+    }
+
+    #[test]
+    fn context_forget_ccr_shadow_records_without_applying() {
+        // A fresh large result: no age/usage gate for CCR, but shadow still
+        // changes nothing and the candidate is disjoint from tombstones.
+        let output = "y".repeat(forget::CCR_MIN_CHARS + 100);
+        let items = vec![
+            json!({"type": "message", "role": "user",
+                   "content": [{"type": "input_text", "text": "Start"}]}),
+            json!({"type": "function_call", "call_id": "c1", "name": "spawn_subagent"}),
+            json!({"type": "function_call_output", "call_id": "c1", "output": output}),
+        ];
+        let remembered = HashSet::new();
+        let shadow = context_forget(
+            Mode::Shadow,
+            &items,
+            10,
+            Some(10000),
+            None,
+            &remembered,
+            &remembered,
+        )
+        .unwrap();
+        assert_eq!(shadow.outcome, "would-forget");
+        assert!(!shadow.applied);
+        assert!(shadow.candidates.is_empty());
+        assert_eq!(shadow.ccr_candidates.len(), 1);
+        assert!(shadow.ccr_saved_chars > 0);
+    }
+
+    #[test]
+    fn compact_suggest_thresholds_and_fallbacks() {
+        let mut state = CompactSuggestState::default();
+        // Off does nothing.
+        assert!(compact_suggest(Mode::Off, &mut state, 999_999, Some(256_000), None, 0).is_none());
+        // 85% of the 256k compaction threshold is 217600.
+        let below =
+            compact_suggest(Mode::Shadow, &mut state, 200_000, Some(256_000), None, 0).unwrap();
+        assert_eq!(below.outcome, "below-threshold");
+        assert_eq!(below.suggest_threshold, Some(217_600));
+        assert_eq!(below.headroom, Some(56_000));
+        assert!(
+            below.record,
+            "past 50% of the threshold, below rows are ledgered"
+        );
+        let early =
+            compact_suggest(Mode::Shadow, &mut state, 100_000, Some(256_000), None, 0).unwrap();
+        assert_eq!(early.outcome, "below-threshold");
+        assert!(
+            !early.record,
+            "before 50%, below rows stay out of the ledger"
+        );
+        let hit =
+            compact_suggest(Mode::Shadow, &mut state, 217_600, Some(256_000), None, 0).unwrap();
+        assert_eq!(hit.outcome, "would-suggest");
+        assert_eq!(hit.signal, "size");
+        assert!(!hit.applied);
+        assert!(hit.record);
+        // No compaction configured: 85% of the context window is the fallback base.
+        let mut state = CompactSuggestState::default();
+        let hit =
+            compact_suggest(Mode::Active, &mut state, 850_000, None, Some(1_000_000), 0).unwrap();
+        assert_eq!(hit.outcome, "applied");
+        assert!(hit.applied);
+        assert_eq!(hit.suggest_threshold, Some(850_000));
+        assert_eq!(hit.compaction_threshold, None);
+        // Neither configured: no size signal at any size.
+        let mut state = CompactSuggestState::default();
+        let none = compact_suggest(Mode::Shadow, &mut state, 10_000_000, None, None, 0).unwrap();
+        assert_eq!(none.outcome, "below-threshold");
+        assert_eq!(none.signal, "none");
+        assert!(!none.record);
+    }
+
+    #[test]
+    fn compact_suggest_reminder_spacing_and_tool_signal() {
+        let mut state = CompactSuggestState::default();
+        let first =
+            compact_suggest(Mode::Shadow, &mut state, 220_000, Some(256_000), None, 0).unwrap();
+        assert_eq!(first.outcome, "would-suggest");
+        // Growth under 60k: suppressed and not ledgered.
+        let again =
+            compact_suggest(Mode::Shadow, &mut state, 250_000, Some(256_000), None, 0).unwrap();
+        assert_eq!(again.outcome, "suppressed-reminder-interval");
+        assert!(!again.record);
+        // +60k of growth re-suggests.
+        let later =
+            compact_suggest(Mode::Shadow, &mut state, 280_000, Some(256_000), None, 0).unwrap();
+        assert_eq!(later.outcome, "would-suggest");
+        // Tool-count signal: 50, then every +25, independent of size.
+        let mut state = CompactSuggestState::default();
+        let below = compact_suggest(Mode::Shadow, &mut state, 0, None, None, 49).unwrap();
+        assert_eq!(below.outcome, "below-threshold");
+        let hit = compact_suggest(Mode::Shadow, &mut state, 0, None, None, 50).unwrap();
+        assert_eq!(hit.outcome, "would-suggest");
+        assert_eq!(hit.signal, "tool-count");
+        let again = compact_suggest(Mode::Shadow, &mut state, 0, None, None, 74).unwrap();
+        assert_eq!(again.outcome, "below-threshold");
+        let later = compact_suggest(Mode::Shadow, &mut state, 0, None, None, 75).unwrap();
+        assert_eq!(later.outcome, "would-suggest");
+        assert_eq!(later.signal, "tool-count");
+        // Both signals fresh at once.
+        let mut state = CompactSuggestState::default();
+        let both =
+            compact_suggest(Mode::Shadow, &mut state, 220_000, Some(256_000), None, 50).unwrap();
+        assert_eq!(both.signal, "both");
     }
 
     #[test]
@@ -1052,5 +1403,35 @@ mod tests {
             "tool.admission.test-log: 3 (would-trim 2, trimmed 1), applied 1, saved_chars 2000"
         );
         assert_eq!(lines[1], "turn.continue: 1 (end 1)");
+    }
+
+    #[test]
+    fn context_fold_accounts_on_growth_steps_and_never_applies() {
+        let big = "x".repeat(40_000);
+        let mut items = vec![json!({"role": "user", "content": "goal"})];
+        for _ in 0..6 {
+            items.push(json!({"role": "assistant", "content": big}));
+            items.push(json!({"role": "user", "content": "next"}));
+        }
+        let mut state = FoldState::default();
+        assert!(context_fold(Mode::Off, &mut state, &items, 200_000).is_none());
+        // Below the first growth step: no row.
+        let below = context_fold(Mode::Shadow, &mut state, &items, 49_999).unwrap();
+        assert_eq!(below.outcome, "below-growth-step");
+        assert!(!below.record);
+        // First crossing records would-nudge with a saving estimate.
+        let first = context_fold(Mode::Shadow, &mut state, &items, 60_000).unwrap();
+        assert_eq!(first.outcome, "would-nudge");
+        assert!(first.record);
+        assert!(!first.applied);
+        assert!(first.analysis.would_save_tokens > 0);
+        // Growth under one step: suppressed.
+        let again = context_fold(Mode::Shadow, &mut state, &items, 100_000).unwrap();
+        assert_eq!(again.outcome, "below-growth-step");
+        assert!(!again.record);
+        // Active is accounting-only in P0 too (no fold tool yet).
+        let active = context_fold(Mode::Active, &mut state, &items, 110_000).unwrap();
+        assert_eq!(active.outcome, "would-nudge");
+        assert!(!active.applied);
     }
 }

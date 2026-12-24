@@ -805,9 +805,12 @@ struct SettingsLock {
 fn settings_lock() -> std::io::Result<SettingsLock> {
     let home = auth::home();
     std::fs::create_dir_all(&home)?;
+    // read+write, not append: LockFileEx needs GENERIC_READ/WRITE on Windows.
     let file = std::fs::OpenOptions::new()
         .create(true)
-        .append(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
         .open(home.join("config.lock"))?;
     // Closing the file (dropping the guard) releases it, as leaving the Python `with` does.
     let _ = crate::osutil::lock_file(&file, true, true);
@@ -1416,16 +1419,13 @@ pub async fn models(request: &Map<String, Value>, cwd: &Path) -> Result<Map<Stri
     let cfg = picker_config(request.get("id").and_then(Value::as_str), cwd)?;
     match list_models(&cfg).await {
         Ok(names) => {
-            let cache = session::models_cache()
-                .get("models")
-                .and_then(Value::as_object)
-                .cloned()
-                .unwrap_or_default();
+            let cache = session::models_cache();
+            let known = cache.get("models").and_then(Value::as_object);
             let mut metadata = Map::new();
             for name in &names {
                 metadata.insert(
                     name.clone(),
-                    Value::Object(session::model_metadata(name, Some(&cache))),
+                    Value::Object(session::model_metadata(name, known)),
                 );
             }
             let mut out = Map::new();

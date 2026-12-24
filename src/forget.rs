@@ -9,6 +9,16 @@
 //! Once a result has been forgotten in active mode its call id is remembered in session meta and
 //! stays tombstoned on later requests even when usage drops below the threshold. That keeps the
 //! outgoing prefix stable until the result leaves the transcript (compaction, edits).
+//!
+//! CCR entry storage (P1 of the billion-context borrow, clean-room; mechanism
+//! inspiration only): a large result from any tool is stored under
+//! `log/outputs/` at entry and projected as a deterministic placeholder with
+//! a head excerpt, without waiting for age or a usage threshold. The
+//! placeholder contains no timestamp or randomness, so the outgoing prefix
+//! stays byte-stable; the original text is retrievable with bash `cat` on
+//! the stored file, and the transcript itself is never modified. Storage
+//! only happens in active mode (shadow ledgers would-save and writes
+//! nothing), and a candidate whose archive write fails is not projected.
 
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
@@ -25,6 +35,12 @@ pub const USAGE_THRESHOLD_PERCENT: i64 = 75;
 /// window, so without this the forget gate would never trigger before compaction shrinks
 /// the context; the effective trigger is whichever of the two is lower.
 pub const COMPACTION_THRESHOLD_PERCENT: i64 = 70;
+/// CCR entry-storage floor: results at least this long (about 2000 tokens)
+/// are stored and placeholder-projected regardless of tool, age or usage.
+pub const CCR_MIN_CHARS: usize = 8_000;
+/// Head excerpt length carried in a CCR placeholder so the model can judge
+/// whether retrieving the stored original is worthwhile.
+pub const CCR_HEAD_CHARS: usize = 96;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Candidate {
@@ -40,6 +56,12 @@ pub struct Candidate {
     /// True when this call was forgotten by an earlier active request (stickiness).
     pub remembered: bool,
     pub tombstone: String,
+    /// True for a CCR entry-storage candidate (any tool, size-gated only);
+    /// false for the older age/usage-gated bash tombstone.
+    pub stored: bool,
+    /// Session-relative archive path (`log/outputs/ccr-...txt`) for CCR
+    /// candidates; the placeholder names it for bash retrieval.
+    pub archive: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -77,6 +99,71 @@ pub fn remembered_ids(meta: &Map<String, Value>) -> HashSet<String> {
         .filter(|id| !id.is_empty())
         .map(str::to_string)
         .collect()
+}
+
+/// Call ids whose results were CCR-stored by earlier active requests; they
+/// stay placeholder-projected even if the size floor later changes.
+pub fn remembered_ccr_ids(meta: &Map<String, Value>) -> HashSet<String> {
+    meta.get("ccr_stored")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// FNV-1a 64-bit: a stable content address across runs and platforms (the
+/// std hasher is deliberately not stable). Collisions are caught at archive
+/// time by comparing the existing file's content.
+fn content_hash(text: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in text.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// Session-relative archive path for a stored result. Deterministic in the
+/// content: same text, same path, same placeholder bytes every request.
+pub fn ccr_archive_path(text: &str, chars: usize) -> String {
+    format!("log/outputs/ccr-{:016x}-{chars}.txt", content_hash(text))
+}
+
+/// The deterministic CCR placeholder: size, archive path and a one-line head
+/// excerpt. No timestamp, no randomness — byte-stable across requests.
+pub fn ccr_placeholder(text: &str, chars: usize, archive: &str) -> String {
+    let head: String = text
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(CCR_HEAD_CHARS)
+        .collect();
+    format!("[output {chars} chars stored at {archive}; head: {head}]")
+}
+
+/// Flatten a tool-result content value to its text, for archiving.
+fn content_text(value: &Value) -> Option<String> {
+    match value {
+        Value::String(text) => Some(text.clone()),
+        Value::Array(parts) => {
+            let texts: Vec<String> = parts.iter().filter_map(content_text).collect();
+            if texts.is_empty() {
+                None
+            } else {
+                Some(texts.join("\n"))
+            }
+        }
+        Value::Object(obj) => obj
+            .get("text")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .or_else(|| obj.get("content").and_then(content_text)),
+        _ => None,
+    }
 }
 
 fn collect_tool_names(items: &[Value]) -> HashMap<String, String> {
@@ -361,6 +448,8 @@ pub fn analyze(
             age_turns,
             remembered: was_remembered,
             tombstone: text,
+            stored: false,
+            archive: None,
         });
     }
     let original_chars = candidates.iter().map(|c| c.original_chars).sum();
@@ -383,6 +472,106 @@ pub fn analyze(
         original_chars,
         saved_chars,
     }
+}
+
+/// Select CCR entry-storage candidates: results from any tool at least
+/// `CCR_MIN_CHARS` long (or remembered from an earlier active request),
+/// excluding unarchived tool errors. No age or usage gate: storing at entry
+/// means the placeholder sits at the cache tail when it first appears, so
+/// the prefix-cache disturbance is as small as it can be. Pure selection;
+/// archiving is `archive_ccr`'s job and only happens in active mode.
+pub fn analyze_ccr(items: &[Value], remembered: &HashSet<String>) -> Vec<Candidate> {
+    let names = collect_tool_names(items);
+    let user_positions: Vec<usize> = items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| is_real_user_turn(item))
+        .map(|(index, _)| index)
+        .collect();
+    let mut refs = Vec::new();
+    collect_results(items, &mut refs);
+    let mut candidates = Vec::new();
+    for found in refs {
+        let was_remembered = remembered.contains(&found.call_id);
+        let original_chars = content_chars(found.content);
+        if (!was_remembered && original_chars < CCR_MIN_CHARS) || is_unarchived_error(found.content)
+        {
+            continue;
+        }
+        let Some(text) = content_text(found.content) else {
+            continue;
+        };
+        let archive = ccr_archive_path(&text, original_chars);
+        let placeholder = ccr_placeholder(&text, original_chars, &archive);
+        let placeholder_chars = placeholder.chars().count();
+        if placeholder_chars >= original_chars {
+            continue;
+        }
+        let age_turns = (user_positions.len()
+            - user_positions.partition_point(|&position| position <= found.item_index))
+            as i64;
+        candidates.push(Candidate {
+            call_id: found.call_id.clone(),
+            tool: names
+                .get(&found.call_id)
+                .cloned()
+                .unwrap_or_else(|| "tool".to_string()),
+            item_index: found.item_index,
+            block_index: found.block_index,
+            original_chars,
+            tombstone_chars: placeholder_chars,
+            saved_chars: original_chars - placeholder_chars,
+            age_turns,
+            remembered: was_remembered,
+            tombstone: placeholder,
+            stored: true,
+            archive: Some(archive),
+        });
+    }
+    candidates
+}
+
+/// Write CCR candidates' original text under `out_dir` (the session's
+/// `log/outputs/`), returning only the candidates whose archive is in place
+/// with the exact content. An existing file with different content (hash
+/// collision) or a write failure drops that candidate: it stays unprojected
+/// rather than pointing the model at wrong or missing text.
+pub fn archive_ccr(
+    items: &[Value],
+    candidates: &[Candidate],
+    out_dir: &std::path::Path,
+) -> Vec<Candidate> {
+    let mut refs = Vec::new();
+    collect_results(items, &mut refs);
+    let mut done = Vec::new();
+    for candidate in candidates {
+        let Some(archive) = &candidate.archive else {
+            continue;
+        };
+        let Some(file_name) = archive.rsplit('/').next() else {
+            continue;
+        };
+        let Some(text) = refs
+            .iter()
+            .find(|r| r.call_id == candidate.call_id)
+            .and_then(|r| content_text(r.content))
+        else {
+            continue;
+        };
+        let path = out_dir.join(file_name);
+        let ok = match std::fs::read_to_string(&path) {
+            Ok(existing) => existing == text,
+            Err(_) => {
+                std::fs::create_dir_all(out_dir).is_ok()
+                    && std::fs::write(&path, &text).is_ok()
+                    && std::fs::read_to_string(&path).is_ok_and(|back| back == text)
+            }
+        };
+        if ok {
+            done.push(candidate.clone());
+        }
+    }
+    done
 }
 
 /// Build the outgoing copy with the selected results replaced by their tombstones. The input items
@@ -412,19 +601,45 @@ pub fn project(items: &[Value], candidates: &[Candidate]) -> Vec<Value> {
     out
 }
 
-/// Replace the results of the given call ids with their tombstones in an outgoing copy. Only
-/// bash results are considered, and a result is left alone when it is an unarchived tool error
-/// or the tombstone would not be shorter than the result. The transcript itself is untouched.
-pub fn project_selected(items: &[Value], selected: &HashSet<String>) -> Vec<Value> {
+/// Replace the results of the given call ids with their tombstones in an outgoing copy.
+/// CCR-selected results (any tool) get their stored placeholder, but only
+/// when the archive file is actually in place under `out_dir`; other
+/// selected bash results get the age/usage tombstone. A result is left
+/// alone when it is an unarchived tool error or the replacement would not
+/// be shorter than the result. The transcript itself is untouched.
+pub fn project_selected(
+    items: &[Value],
+    selected: &HashSet<String>,
+    remembered_ccr: &HashSet<String>,
+    out_dir: &std::path::Path,
+) -> Vec<Value> {
     if selected.is_empty() {
         return items.to_vec();
     }
+    // CCR candidates first: a selected large result is placeholder-projected
+    // (archive verified), never double-handled by the bash tombstone below.
+    let all_ccr: Vec<Candidate> = analyze_ccr(items, remembered_ccr)
+        .into_iter()
+        .filter(|c| selected.contains(&c.call_id))
+        .collect();
+    // A CCR-selected result whose archive is missing stays original; it is
+    // not downgraded to the generic bash tombstone.
+    let ccr_ids: HashSet<String> = all_ccr.iter().map(|c| c.call_id.clone()).collect();
+    let ccr: Vec<Candidate> = all_ccr
+        .into_iter()
+        .filter(|c| {
+            c.archive
+                .as_deref()
+                .and_then(|a| a.rsplit('/').next())
+                .is_some_and(|name| out_dir.join(name).is_file())
+        })
+        .collect();
+    let mut out = project(items, &ccr);
     let names = collect_tool_names(items);
     let mut refs = Vec::new();
     collect_results(items, &mut refs);
-    let mut out = items.to_vec();
     for found in refs {
-        if !selected.contains(&found.call_id) {
+        if !selected.contains(&found.call_id) || ccr_ids.contains(&found.call_id) {
             continue;
         }
         if names.get(&found.call_id).map(String::as_str) != Some("bash") {
@@ -798,19 +1013,40 @@ mod tests {
         let big_output = big(6100);
         let items = responses_items(&big_output, 2);
         let selected: HashSet<String> = ["call_1".to_string()].into_iter().collect();
-        let projected = project_selected(&items, &selected);
+        let projected = project_selected(
+            &items,
+            &selected,
+            &empty_set(),
+            std::path::Path::new("/nonexistent"),
+        );
         assert_eq!(
             projected[2]["output"],
             json!("[output 6100 chars omitted, see log/outputs/]")
         );
         assert_eq!(items[2]["output"], json!(big_output), "original untouched");
         let none: HashSet<String> = ["other".to_string()].into_iter().collect();
-        assert_eq!(project_selected(&items, &none), items);
+        assert_eq!(
+            project_selected(
+                &items,
+                &none,
+                &empty_set(),
+                std::path::Path::new("/nonexistent")
+            ),
+            items
+        );
 
         // A non-bash result is never tombstoned even when its id is selected.
         let mut other = items.clone();
         other[1]["name"] = json!("spawn_subagent");
-        assert_eq!(project_selected(&other, &selected), other);
+        assert_eq!(
+            project_selected(
+                &other,
+                &selected,
+                &empty_set(),
+                std::path::Path::new("/nonexistent")
+            ),
+            other
+        );
     }
 
     #[test]
@@ -844,5 +1080,92 @@ mod tests {
             "type": "tool_use", "id": "toolu_1", "name": "bash", "input": {"command": "pytest -q"}
         }]})];
         assert_eq!(describe_call(&anthropic, "toolu_1"), "bash: pytest -q");
+    }
+
+    #[test]
+    fn ccr_selects_large_results_from_any_tool_at_entry() {
+        // No age, no usage: a fresh spawn_subagent result is a candidate,
+        // where the old bash tombstone would never select it.
+        let output = format!("report head\n{}", big(CCR_MIN_CHARS));
+        let mut items = responses_items(&output, 0);
+        items[1]["name"] = json!("spawn_subagent");
+        let candidates = analyze_ccr(&items, &empty_set());
+        assert_eq!(candidates.len(), 1);
+        let c = &candidates[0];
+        assert!(c.stored);
+        assert_eq!(c.tool, "spawn_subagent");
+        assert!(c.tombstone.starts_with("[output "));
+        assert!(c.tombstone.contains("stored at log/outputs/ccr-"));
+        assert!(c.tombstone.contains("head: report head"));
+        assert!(c.saved_chars > CCR_MIN_CHARS - 300);
+        // Projection replaces only the result; transcript untouched.
+        let projected = project(&items, &candidates);
+        assert_eq!(projected[2]["output"], json!(c.tombstone));
+        assert_eq!(items[2]["output"], json!(output));
+    }
+
+    #[test]
+    fn ccr_threshold_boundary_and_error_exclusion() {
+        let below = responses_items(&big(CCR_MIN_CHARS - 1), 0);
+        assert!(analyze_ccr(&below, &empty_set()).is_empty());
+        let at = responses_items(&big(CCR_MIN_CHARS), 0);
+        assert_eq!(analyze_ccr(&at, &empty_set()).len(), 1);
+        let error = format!("bash: the tool call failed {}", big(CCR_MIN_CHARS));
+        let blocked = responses_items(&error, 0);
+        assert!(analyze_ccr(&blocked, &empty_set()).is_empty());
+    }
+
+    #[test]
+    fn ccr_placeholder_is_deterministic() {
+        let output = format!("alpha\nbeta\t gamma\n{}", big(CCR_MIN_CHARS));
+        let items = responses_items(&output, 0);
+        let first = analyze_ccr(&items, &empty_set());
+        let second = analyze_ccr(&items, &empty_set());
+        assert_eq!(first, second, "same content, same placeholder bytes");
+        assert!(first[0].tombstone.contains("head: alpha beta gamma"));
+        // Remembered ids stay candidates even below the size floor.
+        let small = responses_items(&big(7000), 0);
+        let remembered: HashSet<String> = ["call_1".to_string()].into_iter().collect();
+        let sticky = analyze_ccr(&small, &remembered);
+        assert_eq!(sticky.len(), 1);
+        assert!(sticky[0].remembered);
+    }
+
+    #[test]
+    fn ccr_archive_round_trip_and_collision_guard() {
+        let output = format!("full text here\n{}", big(CCR_MIN_CHARS));
+        let items = responses_items(&output, 0);
+        let candidates = analyze_ccr(&items, &empty_set());
+        let dir = std::env::temp_dir().join(format!("freehand-ccr-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let archived = archive_ccr(&items, &candidates, &dir);
+        assert_eq!(archived.len(), 1);
+        let file = dir.join(
+            archived[0]
+                .archive
+                .as_deref()
+                .unwrap()
+                .rsplit('/')
+                .next()
+                .unwrap(),
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), output);
+        // Idempotent: archiving again keeps the candidate.
+        assert_eq!(archive_ccr(&items, &candidates, &dir).len(), 1);
+        // project_selected projects only with the archive in place.
+        let selected: HashSet<String> = ["call_1".to_string()].into_iter().collect();
+        let projected = project_selected(&items, &selected, &empty_set(), &dir);
+        assert_eq!(projected[2]["output"], json!(candidates[0].tombstone));
+        let missing = project_selected(
+            &items,
+            &selected,
+            &empty_set(),
+            std::path::Path::new("/nonexistent"),
+        );
+        assert_eq!(missing[2]["output"], json!(output));
+        // A colliding file with different content drops the candidate.
+        std::fs::write(&file, "different").unwrap();
+        assert!(archive_ccr(&items, &candidates, &dir).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

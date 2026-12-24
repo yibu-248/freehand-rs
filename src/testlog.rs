@@ -201,50 +201,345 @@ fn test_word(token: &str) -> bool {
             .is_some_and(|c| !is_word_char(c))
 }
 
-/// Whether a shell command line looks like a test-runner invocation.
-pub fn is_test_command(command: &str) -> bool {
-    let cleaned: String = command
-        .chars()
-        .map(|c| {
-            if matches!(c, ';' | '|' | '&' | '(' | ')' | '\n' | '\r') {
-                ' '
-            } else {
-                c
-            }
-        })
-        .collect();
-    let tokens: Vec<&str> = cleaned
-        .split_whitespace()
-        .map(|t| t.trim_matches(|c| matches!(c, '"' | '\'' | '`' | ',')))
-        .filter(|t| !t.is_empty())
-        .collect();
-    for (i, token) in tokens.iter().enumerate() {
-        if is_runner_token(token) {
-            return true;
+/// Drop heredoc bodies: text fed to `cat > file <<'EOF' … EOF` or
+/// `python3 - <<'PY' … PY` is data, not commands, even when it mentions a
+/// test runner. The operator line itself is kept, and anything after the
+/// terminator line is parsed normally.
+fn strip_heredocs(command: &str) -> String {
+    let mut out = String::with_capacity(command.len());
+    let mut pending: Vec<String> = Vec::new();
+    for line in command.split_inclusive('\n') {
+        let trimmed = line.trim();
+        if let Some(pos) = pending.iter().position(|d| d == trimmed) {
+            pending.drain(..=pos);
+            continue;
         }
-        let base = basename(token);
-        if base == "node"
-            && tokens.iter().skip(i + 1).any(|t| {
-                t.strip_prefix("--test")
-                    .is_some_and(|r| r.chars().next().is_none_or(|c| !is_word_char(c)))
-            })
-        {
-            return true;
+        if !pending.is_empty() {
+            continue;
         }
-        if matches!(
-            base.as_str(),
-            "npm" | "pnpm" | "yarn" | "bun" | "deno" | "cargo" | "go"
-        ) {
-            let mut j = i + 1;
-            if tokens.get(j).is_some_and(|t| *t == "run") {
-                j += 1;
+        out.push_str(line);
+        // Collect heredoc delimiters on this line, outside quotes.
+        let bytes = line.as_bytes();
+        let mut quote: Option<u8> = None;
+        let mut i = 0;
+        while i < bytes.len() {
+            let b = bytes[i];
+            match quote {
+                Some(q) => {
+                    if b == q {
+                        quote = None;
+                    }
+                }
+                None => match b {
+                    b'\'' | b'"' => quote = Some(b),
+                    b'<' if bytes.get(i + 1) == Some(&b'<') && bytes.get(i + 2) != Some(&b'<') => {
+                        let mut j = i + 2;
+                        if bytes.get(j) == Some(&b'-') {
+                            j += 1;
+                        }
+                        while bytes.get(j).is_some_and(|c| c.is_ascii_whitespace()) {
+                            j += 1;
+                        }
+                        if matches!(bytes.get(j), Some(b'\'' | b'"')) {
+                            j += 1;
+                        }
+                        let start = j;
+                        while bytes
+                            .get(j)
+                            .is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_')
+                        {
+                            j += 1;
+                        }
+                        if j > start && (bytes[start].is_ascii_alphabetic() || bytes[start] == b'_')
+                        {
+                            pending.push(line[start..j].to_string());
+                        }
+                        i = j;
+                        continue;
+                    }
+                    _ => {}
+                },
             }
-            if tokens.get(j).is_some_and(|t| test_word(t)) {
-                return true;
-            }
+            i += 1;
         }
     }
-    false
+    out
+}
+
+/// Split a command line into pipeline/sequence segments. Separators inside
+/// quotes do not split, so `grep -E 'cargo test|rustc'` stays one segment
+/// whose head is `grep`.
+fn command_segments(command: &str) -> Vec<String> {
+    let mut segments = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = command.chars().peekable();
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(q) => {
+                cur.push(c);
+                if c == q {
+                    quote = None;
+                } else if c == '\\' && q == '"' {
+                    if let Some(next) = chars.next() {
+                        cur.push(next);
+                    }
+                }
+            }
+            None => match c {
+                '\'' | '"' => {
+                    quote = Some(c);
+                    cur.push(c);
+                }
+                '\\' => {
+                    cur.push(c);
+                    if let Some(next) = chars.next() {
+                        cur.push(next);
+                    }
+                }
+                ';' | '|' | '&' | '\n' | '\r' | '(' | ')' | '`' => {
+                    segments.push(std::mem::take(&mut cur));
+                }
+                _ => cur.push(c),
+            },
+        }
+    }
+    segments.push(cur);
+    segments
+}
+
+/// Whitespace tokenisation that keeps quoted text as one token (quotes
+/// stripped), so an argument mentioning a runner is never mistaken for the
+/// command head.
+fn segment_tokens(segment: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = segment.chars().peekable();
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(q) => {
+                if c == q {
+                    quote = None;
+                } else if c == '\\' && q == '"' {
+                    if let Some(next) = chars.next() {
+                        cur.push(next);
+                    }
+                } else {
+                    cur.push(c);
+                }
+            }
+            None => match c {
+                '\'' | '"' => quote = Some(c),
+                '\\' => {
+                    if let Some(next) = chars.next() {
+                        cur.push(next);
+                    }
+                }
+                c if c.is_whitespace() => {
+                    if !cur.is_empty() {
+                        tokens.push(std::mem::take(&mut cur));
+                    }
+                }
+                _ => cur.push(c),
+            },
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens
+}
+
+fn is_env_assignment(token: &str) -> bool {
+    let Some((name, _)) = token.split_once('=') else {
+        return false;
+    };
+    !name.is_empty()
+        && name
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn is_redirect(token: &str) -> bool {
+    let rest = token.trim_start_matches(|c: char| c.is_ascii_digit());
+    rest.starts_with('>') || rest.starts_with('<')
+}
+
+/// Whether one pipeline segment actually executes a test runner: the runner
+/// must be in command position, after any env assignments or wrappers
+/// (`timeout`, `env`, `nohup`, …). Mentions in arguments (`grep 'cargo
+/// test'`, `ps … | grep cargo`, `echo cargo test`) do not count.
+fn segment_is_test_command(tokens: &[String]) -> bool {
+    let mut i = 0;
+    // Skip prefixes that wrap the real command.
+    loop {
+        let Some(token) = tokens.get(i) else {
+            return false;
+        };
+        if is_env_assignment(token) || is_redirect(token) {
+            i += 1;
+            continue;
+        }
+        match basename(token).as_str() {
+            "env" => {
+                i += 1;
+                while let Some(t) = tokens.get(i) {
+                    if t == "-u" || t == "--unset" {
+                        i += 2;
+                    } else if t.starts_with('-') || is_env_assignment(t) {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            "timeout" => {
+                i += 1;
+                while let Some(t) = tokens.get(i) {
+                    if matches!(t.as_str(), "-k" | "--kill-after" | "-s" | "--signal") {
+                        i += 2;
+                    } else if t.starts_with('-') {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+                // The duration operand.
+                if tokens
+                    .get(i)
+                    .is_some_and(|t| t.chars().next().is_some_and(|c| c.is_ascii_digit()))
+                {
+                    i += 1;
+                }
+            }
+            "nice" => {
+                i += 1;
+                if tokens.get(i).is_some_and(|t| t == "-n") {
+                    i += 2;
+                } else if tokens.get(i).is_some_and(|t| {
+                    t.starts_with('-') && t[1..].chars().all(|c| c.is_ascii_digit())
+                }) {
+                    i += 1;
+                }
+            }
+            "stdbuf" => {
+                i += 1;
+                while tokens.get(i).is_some_and(|t| t.starts_with('-')) {
+                    // `-oL` is attached; a bare `-o` takes the next token.
+                    i += if tokens[i].len() <= 2 { 2 } else { 1 };
+                }
+            }
+            "sudo" => {
+                i += 1;
+                while let Some(t) = tokens.get(i) {
+                    if matches!(t.as_str(), "-u" | "-g" | "-h" | "-p") {
+                        i += 2;
+                    } else if t.starts_with('-') || is_env_assignment(t) {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            "nohup" | "time" | "command" | "builtin" | "exec" => i += 1,
+            _ => break,
+        }
+    }
+    let Some(head) = tokens.get(i) else {
+        return false;
+    };
+    let base = basename(head);
+    let rest = &tokens[i + 1..];
+    if is_runner_token(head) {
+        return true;
+    }
+    match base.as_str() {
+        // `bash -c 'cargo test …'` really executes its argument.
+        "bash" | "sh" | "zsh" | "dash" => {
+            if let Some(pos) = rest
+                .iter()
+                .position(|t| t.starts_with('-') && !t.starts_with("--") && t[1..].contains('c'))
+            {
+                return rest.get(pos + 1).is_some_and(|cmd| is_test_command(cmd));
+            }
+            // `bash test.sh` / `sh run_tests`.
+            rest.iter()
+                .find(|t| !t.starts_with('-'))
+                .is_some_and(|t| is_runner_token(t))
+        }
+        "npx" | "bunx" => rest
+            .iter()
+            .find(|t| !t.starts_with('-'))
+            .is_some_and(|t| is_runner_token(t) || test_word(t)),
+        "uv" | "poetry" | "pdm" => {
+            if rest.first().is_some_and(|t| t == "run") {
+                let mut j = 1;
+                while let Some(t) = rest.get(j) {
+                    if matches!(t.as_str(), "--with" | "--python" | "-p") {
+                        j += 2;
+                    } else if t.starts_with('-') {
+                        j += 1;
+                    } else {
+                        break;
+                    }
+                }
+                return segment_is_test_command(&rest[j..]);
+            }
+            false
+        }
+        "python" | "python3" | "py" => {
+            rest.first().is_some_and(|t| t == "-m")
+                && rest
+                    .get(1)
+                    .is_some_and(|t| matches!(basename(t).as_str(), "pytest" | "unittest"))
+        }
+        "node" => rest.iter().any(|t| {
+            t.strip_prefix("--test")
+                .is_some_and(|r| r.chars().next().is_none_or(|c| !is_word_char(c)))
+        }),
+        "npm" | "pnpm" | "yarn" | "bun" | "deno" | "cargo" | "go" => {
+            let mut j = 0;
+            // `cargo +stable test`, `pnpm --filter x test` style prefixes.
+            while rest
+                .get(j)
+                .is_some_and(|t| t.starts_with('+') || t == "--color")
+            {
+                j += if rest[j] == "--color" { 2 } else { 1 };
+            }
+            if rest.get(j).is_some_and(|t| t == "run") {
+                j += 1;
+            }
+            if rest.get(j).is_some_and(|t| t == "dlx") {
+                return rest
+                    .get(j + 1)
+                    .is_some_and(|t| is_runner_token(t) || test_word(t));
+            }
+            if base == "cargo" && rest.get(j).is_some_and(|t| t == "nextest") {
+                return true;
+            }
+            rest.get(j).is_some_and(|t| test_word(t))
+        }
+        "make" | "just" | "task" => rest
+            .iter()
+            .find(|t| !t.starts_with('-') && !is_env_assignment(t))
+            .is_some_and(|t| test_word(t)),
+        _ => false,
+    }
+}
+
+/// Whether a shell command line looks like a test-runner invocation. Only a
+/// runner in command position counts: heredoc bodies, quoted strings, and
+/// mentions in `grep`/`ps`/`echo`-style arguments are not executions (they
+/// previously flooded the shadow ledger with unsupported-log noise, and
+/// would risk mis-folding if test-log ever goes active).
+pub fn is_test_command(command: &str) -> bool {
+    let stripped = strip_heredocs(command);
+    command_segments(&stripped)
+        .iter()
+        .any(|segment| segment_is_test_command(&segment_tokens(segment)))
 }
 
 // ---- line grammar ------------------------------------------------------------------------------------------------- //
@@ -534,6 +829,48 @@ fn is_progress_line(l: &str) -> bool {
     }
     false
 }
+
+/// Cargo build-progress lines (`   Compiling foo v1.2.3`, `  Downloaded bar v0.4.0`,
+/// ` Downloading crates ...`, `    Updating 'tuna' index`). In the 2026-12-23/24 shadow
+/// ledger these were the bulk of recognized cargo logs (21,262 of 31,988 chars in one
+/// would-fold row) yet stayed protected, and a compile killed before the test summary
+/// (17,964 of 18,172 chars) was not recognized at all. The shape is kept tight — a
+/// version token for crate lines — so test stdout merely mentioning "Compiling" stays.
+/// `Finished` (build timing), `Running` (suite identity) and `Blocking` (lock
+/// contention) carry signal and are deliberately not progress.
+fn is_cargo_progress_line(l: &str) -> bool {
+    for kw in [
+        "Compiling",
+        "Checking",
+        "Documenting",
+        "Fresh",
+        "Downloaded",
+    ] {
+        if let Some(rest) = l.strip_prefix(kw).and_then(|r| r.strip_prefix(' ')) {
+            let mut parts = rest.split_whitespace();
+            let name_ok = parts
+                .next()
+                .is_some_and(|n| !n.is_empty() && n.chars().all(|c| is_word_char(c) || c == '-'));
+            let version_ok = parts.next().is_some_and(|v| {
+                v.strip_prefix('v')
+                    .is_some_and(|d| d.chars().next().is_some_and(|c| c.is_ascii_digit()))
+            });
+            return name_ok && version_ok;
+        }
+    }
+    if l == "Downloading crates ..." {
+        return true;
+    }
+    if let Some(rest) = l.strip_prefix("Updating ") {
+        return rest.ends_with(" index") || rest.starts_with("git repository ");
+    }
+    false
+}
+
+/// Cargo progress lines needed before a summary-less compile log counts as a test log
+/// (a `cargo test` killed or timed out during the build). Below this the plan's
+/// net-saving floor would refuse the fold anyway.
+const MIN_CARGO_PROGRESS_LINES: usize = 10;
 
 fn is_notice_line(l: &str) -> bool {
     let low = l.to_ascii_lowercase();
@@ -1031,6 +1368,17 @@ fn segment(output: &str) -> Vec<Item> {
             index += 1;
             continue;
         }
+        if is_cargo_progress_line(line) {
+            items.push(Item {
+                start: index,
+                end: index + 1,
+                kind: Kind::Progress,
+                label: "cargo build progress".to_string(),
+                source: None,
+            });
+            index += 1;
+            continue;
+        }
         if is_notice_line(line) {
             let repeated = !seen_notices.insert(line.to_string());
             if repeated {
@@ -1304,11 +1652,18 @@ pub fn is_test_log(command: &str, output: &str) -> bool {
     if !is_test_command(command) {
         return false;
     }
+    let mut cargo_progress = 0usize;
     for raw in split_lines(output) {
         let plain = strip_ansi(raw);
         let l = plain.trim();
         if is_summary_line(l) || is_pytest_summary(l) || is_go_summary(l) {
             return true;
+        }
+        if is_cargo_progress_line(l) {
+            cargo_progress += 1;
+            if cargo_progress >= MIN_CARGO_PROGRESS_LINES {
+                return true;
+            }
         }
     }
     false
@@ -1672,6 +2027,63 @@ mod tests {
     }
 
     #[test]
+    fn command_recognition_requires_command_position() {
+        // Real executions, in the shapes the ledger actually contains.
+        assert!(is_test_command(
+            "cd /home/hatch/workspace/freehand-rs && cargo test --release -j 1 2>&1 | tail -20"
+        ));
+        assert!(is_test_command(
+            "export PATH=/home/hatch/.cargo/bin:$PATH; cd /root/workspace/orbien-latest && cargo --version && cargo test --workspace"
+        ));
+        assert!(is_test_command(
+            "cd x && HOME=/home/hatch PATH=/home/hatch/.cargo/bin:$PATH cargo test --release 2>&1"
+        ));
+        assert!(is_test_command(
+            "cd x && /home/hatch/.cargo/bin/cargo test --bin freehand fold::tests -j 1"
+        ));
+        assert!(is_test_command("timeout 600 cargo test --release"));
+        assert!(is_test_command("timeout -k 5 600 cargo test"));
+        assert!(is_test_command("env CARGO_TERM_COLOR=never cargo test"));
+        assert!(is_test_command("nohup cargo test > /tmp/t.log 2>&1 &"));
+        assert!(is_test_command("cargo +stable test"));
+        assert!(is_test_command("cargo nextest run"));
+        assert!(is_test_command("bash -c 'cargo test --release'"));
+        assert!(is_test_command("uv run pytest -q"));
+        assert!(is_test_command(
+            "cargo test --release 2>&1 | grep -E '^test result'"
+        ));
+
+        // Mentions are not executions: heredoc bodies, quoted strings, and
+        // grep/ps/echo arguments flooded the shadow ledger before this.
+        assert!(!is_test_command(
+            "cat > /tmp/run-checks.sh <<'EOF'\n#!/usr/bin/env bash\ncargo test --release\nEOF"
+        ));
+        assert!(!is_test_command(
+            "cd x && python3 - <<'PY'\ns = open('review.md').read()\ns = s.replace('- `cargo test --workspace -j 2`', '- done')\nPY"
+        ));
+        assert!(!is_test_command(
+            "ps -eo pid,args | grep -E 'cargo test|rustc --crate-name'"
+        ));
+        assert!(!is_test_command(
+            "sleep 20; printf '%s\\n' '--- test process ---'; ps -p 98104 -o pid,cmd"
+        ));
+        assert!(!is_test_command(
+            "cd orbien-review-latest; rg -n 'cargo|test|pnpm|clippy' .github/workflows/test-job.yml; cat tests/e2e/run_all.sh"
+        ));
+        assert!(!is_test_command("echo cargo test"));
+        assert!(!is_test_command(": npm test"));
+        assert!(!is_test_command("grep -rn \"cargo test\" review/"));
+        assert!(!is_test_command("cargo --version && rustc --version"));
+        assert!(!is_test_command(
+            "cat > review.md <<'EOF'\n# Review\n- `cargo test --workspace -j 2` passed\nEOF"
+        ));
+        // A real run after a heredoc still counts.
+        assert!(is_test_command(
+            "cat > /tmp/notes.md <<'EOF'\ncargo test mentioned here\nEOF\ncargo test --release"
+        ));
+    }
+
+    #[test]
     fn output_recognition_requires_a_runner_summary() {
         let cargo_ok = "running 2 tests\ntest result: ok. 2 passed; 0 failed; 0 ignored\n";
         assert!(is_test_log("cargo test", cargo_ok));
@@ -1718,6 +2130,78 @@ mod tests {
         assert!(folded.contains("assertion failed: left == right"));
         assert!(folded.contains("test result: FAILED. 558 passed; 1 failed"));
         assert!(!folded.contains("case_100 ... ok"), "{folded}");
+    }
+
+    fn cargo_compile_block(n: usize) -> String {
+        let mut s = String::from("    Updating `tuna` index\n Downloading crates ...\n");
+        for i in 0..n {
+            s.push_str(&format!("  Downloaded crate-{i} v1.0.{i}\n"));
+            s.push_str(&format!("   Compiling crate-{i} v1.0.{i}\n"));
+        }
+        s
+    }
+
+    #[test]
+    fn cargo_build_progress_folds_and_signal_lines_survive() {
+        let mut output = cargo_compile_block(60);
+        output.push_str("    Blocking waiting for file lock on build directory\n");
+        output.push_str("    Finished `release` profile [optimized] target(s) in 1m 02s\n");
+        output.push_str("     Running unittests src/main.rs (target/release/deps/freehand-abc)\n\nrunning 2 tests\ntest a::one ... ok\ntest a::two ... ok\n\ntest result: ok. 2 passed; 0 failed; 0 ignored; finished in 0.01s\n");
+        let result = plan("cargo test --release", &output, "/tmp/out/t001_c1.txt");
+        let folded = result
+            .text
+            .as_ref()
+            .expect("cargo build progress should fold");
+        assert!(result.net_saved_chars > 3_000, "{result:?}");
+        assert!(
+            folded.contains("[test-log: omitted 122 lines: cargo build progress]"),
+            "{folded}"
+        );
+        assert!(!folded.contains("Compiling crate-30"), "{folded}");
+        assert!(
+            folded.contains("Blocking waiting for file lock"),
+            "{folded}"
+        );
+        assert!(folded.contains("Finished `release` profile"), "{folded}");
+        assert!(folded.contains("Running unittests src/main.rs"), "{folded}");
+        assert!(folded.contains("test result: ok. 2 passed"), "{folded}");
+    }
+
+    #[test]
+    fn summary_less_cargo_compile_log_is_recognized_and_folds() {
+        // A cargo test killed during the build: no summary line ever arrives.
+        let mut output = cargo_compile_block(80);
+        output.push_str("error[E0308]: mismatched types\n  --> src/main.rs:10:5\nerror: could not compile `freehand` (bin \"freehand\") due to 1 previous error\n");
+        assert!(is_test_log("cargo test --release", &output));
+        let result = plan("cargo test --release", &output, "/tmp/out/t001_c1.txt");
+        let folded = result
+            .text
+            .as_ref()
+            .expect("compile progress should fold without a summary");
+        assert!(
+            folded.contains("error[E0308]: mismatched types"),
+            "{folded}"
+        );
+        assert!(
+            folded.contains("error: could not compile `freehand`"),
+            "{folded}"
+        );
+        assert!(!folded.contains("Compiling crate-40"), "{folded}");
+        // A handful of progress lines is not a log, and lookalikes never count.
+        assert!(!is_test_log("cargo test", &cargo_compile_block(2)));
+        assert!(!is_cargo_progress_line("Compiling the report now"));
+        assert!(!is_cargo_progress_line("Downloaded the file v2"));
+        assert!(!is_cargo_progress_line(
+            "Finished `release` profile [optimized] target(s) in 6.74s"
+        ));
+        assert!(!is_cargo_progress_line(
+            "Blocking waiting for file lock on build directory"
+        ));
+        assert!(is_cargo_progress_line(
+            "Compiling freehand v0.1.6 (/home/x)"
+        ));
+        assert!(is_cargo_progress_line("Checking tokio-macros v2.7.2"));
+        assert!(is_cargo_progress_line("Updating crates.io index"));
     }
 
     #[test]

@@ -281,30 +281,28 @@ fn truthy(v: Option<&Value>) -> bool {
 /// content list that is empty would raise there; the points `Anthropic::cache_points` returns
 /// are always in range with a non-empty content list, so those are skipped here instead.)
 pub fn mark_cache_points(items: &[Value], points: &[usize]) -> Vec<Value> {
-    if points.is_empty() {
-        return items.to_vec();
-    }
     let mut out = items.to_vec();
+    mark_cache_points_in_place(&mut out, points);
+    out
+}
+
+/// The same marking on items the caller already owns (the Anthropic wire copy): only the
+/// pointed items' last block gains `cache_control`, nothing is cloned. Key order matches
+/// `mark_cache_points`: inserting into the existing block appends the key the same way, and
+/// the item's `content` key keeps its position either way.
+pub fn mark_cache_points_in_place(items: &mut [Value], points: &[usize]) {
     for &i in points {
-        let Some(item) = out.get(i).cloned() else {
+        let Some(content) = items
+            .get_mut(i)
+            .and_then(|item| item.get_mut("content"))
+            .and_then(Value::as_array_mut)
+        else {
             continue;
         };
-        let Some(content) = item.get("content").and_then(Value::as_array) else {
-            continue;
-        };
-        if content.is_empty() {
-            continue;
-        }
-        let mut content = content.clone();
-        let last = content.len() - 1;
-        if let Some(block) = content[last].as_object_mut() {
+        if let Some(block) = content.last_mut().and_then(Value::as_object_mut) {
             block.insert("cache_control".into(), json!({"type": "ephemeral"}));
         }
-        if let Some(obj) = out[i].as_object_mut() {
-            obj.insert("content".into(), Value::Array(content));
-        }
     }
-    out
 }
 
 /// Serialize a request body map with one key substituted, without cloning
@@ -750,6 +748,34 @@ mod tests {
         assert!(marked[1]["content"][0].get("cache_control").is_none());
         // The items passed in are not changed.
         assert!(items[0]["content"][1].get("cache_control").is_none());
+    }
+
+    #[test]
+    fn marking_in_place_is_byte_identical_to_marking_a_clone() {
+        // Escapes, unicode, a tool_result, an already-marked block, and the shapes both
+        // forms skip: empty content, string content, a non-object last block, a point
+        // past the end, and a repeated point.
+        let items = vec![
+            json!({"role": "user", "content": [
+                {"type": "text", "text": "héllo 😀 \"q\" \\ \n"}]}),
+            json!({"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "t1",
+                 "content": [{"type": "text", "text": "résultat"}]}]}),
+            json!({"role": "assistant", "content": [
+                {"type": "text", "text": "c", "cache_control": {"type": "ephemeral"}}]}),
+            json!({"role": "user", "content": []}),
+            json!({"role": "user", "content": "plain"}),
+            json!({"role": "user", "content": ["not-a-block"]}),
+        ];
+        for points in [&[][..], &[0][..], &[0, 1, 2, 3, 4, 5, 99, 0][..]] {
+            let mut in_place = items.clone();
+            mark_cache_points_in_place(&mut in_place, points);
+            assert_eq!(
+                json_compact(&Value::Array(in_place)),
+                json_compact(&Value::Array(mark_cache_points(&items, points))),
+                "points {points:?}"
+            );
+        }
     }
 
     #[test]

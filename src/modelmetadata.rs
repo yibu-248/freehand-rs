@@ -342,6 +342,12 @@ pub fn effort_levels(options: Option<&Value>) -> Option<String> {
     )
 }
 
+fn valid_effort_levels(levels: &str) -> bool {
+    levels
+        .split_whitespace()
+        .all(|level| LEVELS.contains(&level))
+}
+
 pub fn clean_efforts(value: Option<&Value>) -> Map<String, Value> {
     let Some(value) = value.and_then(Value::as_object) else {
         return Map::new();
@@ -354,10 +360,7 @@ pub fn clean_efforts(value: Option<&Value>) -> Map<String, Value> {
         let mut kept = Map::new();
         for (name, levels) in models {
             if let Some(levels) = levels.as_str() {
-                if levels
-                    .split_whitespace()
-                    .all(|level| LEVELS.contains(&level))
-                {
+                if valid_effort_levels(levels) {
                     kept.insert(name.clone(), Value::String(levels.to_string()));
                 }
             }
@@ -428,7 +431,12 @@ pub fn efforts(
     }
     let mut services: Vec<&str> = HOST_PROVIDERS
         .iter()
-        .filter(|(suffix, _)| host == *suffix || host.ends_with(&format!(".{suffix}")))
+        .filter(|(suffix, _)| {
+            host == *suffix
+                || host
+                    .strip_suffix(*suffix)
+                    .is_some_and(|prefix| prefix.ends_with('.'))
+        })
         .map(|(_, name)| *name)
         .collect();
     services.push(&host);
@@ -451,7 +459,11 @@ pub fn efforts(
                 continue;
             };
             for name in &names {
-                if let Some(levels) = found.get(*name).and_then(Value::as_str) {
+                if let Some(levels) = found
+                    .get(*name)
+                    .and_then(Value::as_str)
+                    .filter(|levels| valid_effort_levels(levels))
+                {
                     return Some(levels.split_whitespace().map(str::to_string).collect());
                 }
             }
@@ -785,5 +797,57 @@ mod tests {
         assert_eq!(hostname("https:///x"), None);
         assert_eq!(hostname("localhost:4000"), None);
         assert_eq!(hostname(""), None);
+    }
+
+    #[test]
+    fn lazy_effort_lookup_matches_pre_cleaned_catalog() {
+        let table = json!({
+            "api.moonshot.ai": {
+                "kimi-k3": "low bogus",
+                "kimi-k3:valid": "low high",
+                "m": "medium",
+                "bare": "low  high",
+                "empty": ""
+            },
+            "other.example": null
+        });
+        let table_value = table;
+        let table = table_value.as_object().unwrap();
+        let cleaned = clean_efforts(Some(&table_value));
+        for model in ["kimi-k3", "kimi-k3:valid", "m", "bare", "empty", "missing"] {
+            for base in [
+                "https://api.moonshot.ai/v1",
+                "https://sub.api.moonshot.ai/v1",
+                "https://evil-moonshot.ai/v1",
+            ] {
+                assert_eq!(
+                    efforts(&[table], Some(&json!(base)), model),
+                    efforts(&[&cleaned], Some(&json!(base)), model),
+                    "{base} {model}"
+                );
+            }
+        }
+        // Invalid per-model entry must fall through to the bundled table.
+        let openai_raw = json!({"api.openai.com": {"gpt-5.2": "low not-a-level"}});
+        let openai_raw_value = openai_raw;
+        let openai_raw = openai_raw_value.as_object().unwrap();
+        let openai_clean = clean_efforts(Some(&openai_raw_value));
+        for base in [
+            "https://api.openai.com/v1",
+            "https://api.openai.com.evil/v1",
+        ] {
+            assert_eq!(
+                efforts(
+                    &[openai_raw, bundled_efforts()],
+                    Some(&json!(base)),
+                    "gpt-5.2"
+                ),
+                efforts(
+                    &[&openai_clean, bundled_efforts()],
+                    Some(&json!(base)),
+                    "gpt-5.2"
+                )
+            );
+        }
     }
 }

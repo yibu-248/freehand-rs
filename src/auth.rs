@@ -744,9 +744,12 @@ impl Store {
         }
         #[cfg(not(unix))]
         std::fs::create_dir_all(&self.root)?;
+        // read+write, not append: LockFileEx needs GENERIC_READ/WRITE on Windows.
         let file = std::fs::OpenOptions::new()
             .create(true)
-            .append(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
             .open(self.root.join("auth.lock"))?;
         flock(&file, true);
         Ok(FileLock { file })

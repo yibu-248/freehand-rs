@@ -694,7 +694,7 @@ fn file_stat(path: &Path) -> Option<(u64, i128)> {
 
 pub(crate) fn sha_hex(data: &[u8]) -> String {
     let digest = Sha256::digest(data);
-    digest.iter().map(|b| format!("{b:02x}")).collect()
+    crate::osutil::hex_lower(&digest)
 }
 
 fn uuid_hex() -> String {
@@ -1954,6 +1954,11 @@ pub struct Agent {
     /// `context.forget`: call ids whose results the latest evaluation chose to tombstone in the
     /// outgoing request. Filled by `prepare_forget_gate`, read by `request_items`.
     pub forget_selected: HashSet<String>,
+    /// `compact.suggest`: in-session reminder spacing (not persisted; a restart
+    /// resets it, at worst repeating one suggestion).
+    pub compact_suggest_state: judge::CompactSuggestState,
+    /// `context.fold`: growth-step accounting baseline (not persisted).
+    pub fold_state: judge::FoldState,
     /// `memory.*`: the last user turn prepared (item index + text), and the lessons brought into
     /// the current turn (read by `memory.applied` when the turn ends).
     pub memory_processed_user: Option<(usize, String)>,
@@ -2046,6 +2051,8 @@ impl Agent {
             notes: Vec::new(),
             gate: turngate::GateState::default(),
             forget_selected: HashSet::new(),
+            compact_suggest_state: judge::CompactSuggestState::default(),
+            fold_state: judge::FoldState::default(),
             memory_processed_user: None,
             memory_recalled: Vec::new(),
             state_loaded: false,
@@ -3588,6 +3595,8 @@ impl Agent {
         self.retry_waited = 0.0;
         self.prepare_memory_gate().await;
         self.prepare_forget_gate().await;
+        self.prepare_compact_suggest_gate();
+        self.prepare_fold_gate();
         // The last failure, for _gave_up: a ModelError or a network error.
         enum Last {
             Model(ModelError),
@@ -4115,8 +4124,7 @@ impl Agent {
         })])];
         replacement.extend(kept);
         if summary.is_empty()
-            || compaction::estimate(&Value::Array(replacement.clone()))
-                >= compaction::estimate(&Value::Array(original.clone()))
+            || compaction::estimate_slice(&replacement) >= compaction::estimate_slice(&original)
         {
             self.compaction_event(
                 "compaction_failed",
@@ -4212,8 +4220,8 @@ impl Agent {
             {
                 cap = cap.min(
                     py_int(Some(window), 0)
-                        - compaction::estimate(&Value::Array(self.items.clone()))
-                        - compaction::estimate(&Value::String(self.prompt.clone()))
+                        - compaction::estimate_slice(&self.items)
+                        - compaction::estimate_text(&self.prompt)
                         - 1024,
                 );
             }
@@ -4304,23 +4312,48 @@ impl Agent {
         let backend = judge::backend_for(self.cfg.get("judge"));
         if backend.kind == judge::BackendKind::Rules {
             let remembered = forget::remembered_ids(&self.meta);
-            let analysis = forget::analyze(
+            let remembered_ccr = forget::remembered_ccr_ids(&self.meta);
+            let Some(gate) = judge::context_forget(
+                judge::Mode::Active,
                 &self.items,
                 self.meta_i64("last_context_tokens"),
                 self.forget_context_window(),
                 self.forget_compaction_threshold(),
                 &remembered,
-            );
-            return if analysis.candidates.is_empty() {
+                &remembered_ccr,
+            ) else {
+                return std::borrow::Cow::Borrowed(&self.items);
+            };
+            // CCR placeholders only where the archive is actually in place
+            // (written by prepare_forget_gate); a missing archive leaves the
+            // original result in the request.
+            let ccr: Vec<forget::Candidate> = gate
+                .ccr_candidates
+                .into_iter()
+                .filter(|c| {
+                    c.archive
+                        .as_deref()
+                        .and_then(|a| a.rsplit('/').next())
+                        .is_some_and(|name| self.out_dir.join(name).is_file())
+                })
+                .collect();
+            let mut candidates = gate.candidates;
+            candidates.extend(ccr);
+            return if candidates.is_empty() {
                 std::borrow::Cow::Borrowed(&self.items)
             } else {
-                std::borrow::Cow::Owned(forget::project(&self.items, &analysis.candidates))
+                std::borrow::Cow::Owned(forget::project(&self.items, &candidates))
             };
         }
         if self.forget_selected.is_empty() {
             return std::borrow::Cow::Borrowed(&self.items);
         }
-        std::borrow::Cow::Owned(forget::project_selected(&self.items, &self.forget_selected))
+        std::borrow::Cow::Owned(forget::project_selected(
+            &self.items,
+            &self.forget_selected,
+            &forget::remembered_ccr_ids(&self.meta),
+            &self.out_dir,
+        ))
     }
 
     fn forget_context_window(&self) -> Option<i64> {
@@ -4366,18 +4399,31 @@ impl Agent {
         let tokens = self.meta_i64("last_context_tokens");
         let window = self.forget_context_window();
         let remembered = forget::remembered_ids(&self.meta);
+        let remembered_ccr = forget::remembered_ccr_ids(&self.meta);
         let backend = judge::backend_for(self.cfg.get("judge"));
         if backend.kind == judge::BackendKind::Rules {
-            let Some(gate) = judge::context_forget(
+            let Some(mut gate) = judge::context_forget(
                 mode,
                 &self.items,
                 tokens,
                 window,
                 self.forget_compaction_threshold(),
                 &remembered,
+                &remembered_ccr,
             ) else {
                 return;
             };
+            // Active CCR: archive first; only archived candidates are
+            // projected or remembered. Shadow writes nothing.
+            if mode == judge::Mode::Active && !gate.ccr_candidates.is_empty() {
+                gate.ccr_candidates =
+                    forget::archive_ccr(&self.items, &gate.ccr_candidates, &self.out_dir);
+                gate.ccr_saved_chars = gate.ccr_candidates.iter().map(|c| c.saved_chars).sum();
+                if gate.candidates.is_empty() && gate.ccr_candidates.is_empty() {
+                    gate.outcome = "archive-failed";
+                    gate.applied = false;
+                }
+            }
             let mut rec = Map::new();
             rec.insert("mode".into(), json!(gate.mode.as_str()));
             rec.insert("outcome".into(), json!(gate.outcome));
@@ -4407,7 +4453,14 @@ impl Agent {
             );
             rec.insert("candidates".into(), json!(gate.candidates.len()));
             rec.insert("original_chars".into(), json!(gate.original_chars));
-            rec.insert("saved_chars".into(), json!(gate.saved_chars));
+            rec.insert(
+                "saved_chars".into(),
+                json!(gate.saved_chars + gate.ccr_saved_chars),
+            );
+            rec.insert("forget_saved_chars".into(), json!(gate.saved_chars));
+            rec.insert("ccr_candidates".into(), json!(gate.ccr_candidates.len()));
+            rec.insert("ccr_saved_chars".into(), json!(gate.ccr_saved_chars));
+            rec.insert("ccr_min_chars".into(), json!(forget::CCR_MIN_CHARS));
             let calls: Vec<Value> = gate
                 .candidates
                 .iter()
@@ -4418,6 +4471,16 @@ impl Agent {
                 })
                 .collect();
             rec.insert("calls".into(), Value::Array(calls));
+            let ccr_calls: Vec<Value> = gate
+                .ccr_candidates
+                .iter()
+                .map(|c| {
+                    json!({"call_id": c.call_id, "tool": c.tool, "age_turns": c.age_turns,
+                           "original_chars": c.original_chars, "saved_chars": c.saved_chars,
+                           "remembered": c.remembered, "archive": c.archive})
+                })
+                .collect();
+            rec.insert("ccr_calls".into(), Value::Array(ccr_calls));
             self.judge_record(judge::FORGET, rec);
             if mode == judge::Mode::Active && gate.applied {
                 let ids: Vec<Value> = gate
@@ -4426,6 +4489,12 @@ impl Agent {
                     .map(|c| Value::String(c.call_id.clone()))
                     .collect();
                 self.meta.insert("forgotten".into(), Value::Array(ids));
+                let ccr_ids: Vec<Value> = gate
+                    .ccr_candidates
+                    .iter()
+                    .map(|c| Value::String(c.call_id.clone()))
+                    .collect();
+                self.meta.insert("ccr_stored".into(), Value::Array(ccr_ids));
             }
             return;
         }
@@ -4477,8 +4546,28 @@ impl Agent {
         );
         rec.insert("candidates".into(), json!(analysis.candidates.len()));
         rec.insert("original_chars".into(), json!(analysis.original_chars));
+        // CCR entry storage is deterministic and not model-judged: large
+        // results are stored/placeholdered by size alone (active archives
+        // first; shadow only ledgers). Disjoint from the judged pool.
+        let mut ccr_candidates = forget::analyze_ccr(&self.items, &remembered_ccr);
+        if mode == judge::Mode::Active && !ccr_candidates.is_empty() {
+            ccr_candidates = forget::archive_ccr(&self.items, &ccr_candidates, &self.out_dir);
+        }
+        let ccr_saved_chars: usize = ccr_candidates.iter().map(|c| c.saved_chars).sum();
+        rec.insert("ccr_candidates".into(), json!(ccr_candidates.len()));
+        rec.insert("ccr_saved_chars".into(), json!(ccr_saved_chars));
+        rec.insert("ccr_min_chars".into(), json!(forget::CCR_MIN_CHARS));
+        let ccr_calls: Vec<Value> = ccr_candidates
+            .iter()
+            .map(|c| {
+                json!({"call_id": c.call_id, "tool": c.tool, "age_turns": c.age_turns,
+                       "original_chars": c.original_chars, "saved_chars": c.saved_chars,
+                       "remembered": c.remembered, "archive": c.archive})
+            })
+            .collect();
+        rec.insert("ccr_calls".into(), Value::Array(ccr_calls));
 
-        if analysis.candidates.is_empty() {
+        if analysis.candidates.is_empty() && ccr_candidates.is_empty() {
             rec.insert("outcome".into(), json!(analysis.reason));
             rec.insert("applied".into(), json!(false));
             rec.insert("reason".into(), json!(analysis.reason));
@@ -4496,7 +4585,11 @@ impl Agent {
         let mut saved_chars = 0usize;
         let mut judged = 0usize;
         let mut failed = 0usize;
+        let ccr_ids: HashSet<&str> = ccr_candidates.iter().map(|c| c.call_id.as_str()).collect();
         for candidate in &analysis.candidates {
+            if ccr_ids.contains(candidate.call_id.as_str()) {
+                continue; // CCR-stored by size; not model-judged or double-counted
+            }
             if candidate.remembered {
                 selected.insert(candidate.call_id.clone());
                 saved_chars += candidate.saved_chars;
@@ -4569,8 +4662,9 @@ impl Agent {
             details.push(detail);
         }
 
-        let any_selected = !selected.is_empty();
-        rec.insert("saved_chars".into(), json!(saved_chars));
+        let any_selected = !selected.is_empty() || !ccr_candidates.is_empty();
+        rec.insert("saved_chars".into(), json!(saved_chars + ccr_saved_chars));
+        rec.insert("forget_saved_chars".into(), json!(saved_chars));
         rec.insert("calls".into(), Value::Array(details));
         rec.insert("judged".into(), json!(judged));
         rec.insert("errors".into(), json!(failed));
@@ -4586,6 +4680,14 @@ impl Agent {
                     .map(|c| Value::String(c.call_id.clone()))
                     .collect();
                 self.meta.insert("forgotten".into(), Value::Array(ids));
+                let ccr_ids: Vec<Value> = ccr_candidates
+                    .iter()
+                    .map(|c| Value::String(c.call_id.clone()))
+                    .collect();
+                self.meta.insert("ccr_stored".into(), Value::Array(ccr_ids));
+                for c in &ccr_candidates {
+                    selected.insert(c.call_id.clone());
+                }
                 self.forget_selected = selected;
             } else {
                 rec.insert("outcome".into(), json!("kept"));
@@ -4619,6 +4721,104 @@ impl Agent {
     }
 
     /// The session's configured model name (for the ledger label of an LLM judge).
+    /// Evaluate `compact.suggest` once per model call, independently of
+    /// `context.forget`: shadow only ledgers would-suggest rows; active also injects
+    /// a harness note suggesting compaction at the next logical boundary. The note
+    /// is advisory — compaction itself still fires at its configured threshold.
+    fn prepare_compact_suggest_gate(&mut self) {
+        let mode = judge::mode_for(self.cfg.get("judge"), judge::COMPACT_SUGGEST);
+        if mode == judge::Mode::Off || self.compacting {
+            return;
+        }
+        let tokens = self.meta_i64("last_context_tokens");
+        let compaction_threshold = self.forget_compaction_threshold();
+        let context_window = self.forget_context_window();
+        let tool_calls = self.meta_i64("tool_calls");
+        let Some(gate) = judge::compact_suggest(
+            mode,
+            &mut self.compact_suggest_state,
+            tokens,
+            compaction_threshold,
+            context_window,
+            tool_calls,
+        ) else {
+            return;
+        };
+        if gate.record {
+            let mut rec = Map::new();
+            rec.insert("mode".into(), json!(gate.mode.as_str()));
+            rec.insert("outcome".into(), json!(gate.outcome));
+            rec.insert("applied".into(), json!(gate.applied));
+            rec.insert("backend".into(), json!("rules"));
+            rec.insert("signal".into(), json!(gate.signal));
+            rec.insert("context_tokens".into(), json!(gate.context_tokens));
+            rec.insert(
+                "compaction_threshold".into(),
+                gate.compaction_threshold
+                    .map(|t| json!(t))
+                    .unwrap_or(Value::Null),
+            );
+            rec.insert(
+                "suggest_threshold".into(),
+                gate.suggest_threshold
+                    .map(|t| json!(t))
+                    .unwrap_or(Value::Null),
+            );
+            rec.insert(
+                "headroom".into(),
+                gate.headroom.map(|h| json!(h)).unwrap_or(Value::Null),
+            );
+            rec.insert("tool_calls".into(), json!(gate.tool_calls));
+            self.judge_record(judge::COMPACT_SUGGEST, rec);
+        }
+        if gate.applied {
+            self.append_note(
+                "[harness] The context is approaching the compaction threshold. \
+                 At the next logical boundary (a milestone finished, a topic change), \
+                 wrap up the current step and summarize what matters so compaction \
+                 loses as little as possible. No action is required right now.",
+            );
+        }
+    }
+
+    /// Evaluate `context.fold` once per model call (billion-context borrow
+    /// P0): shadow accounting only. Records, per 50K tokens of growth, the
+    /// foldable old range and its estimated saving; injects nothing and
+    /// offers no tool in any mode.
+    fn prepare_fold_gate(&mut self) {
+        let mode = judge::mode_for(self.cfg.get("judge"), judge::FOLD);
+        if mode == judge::Mode::Off || self.compacting {
+            return;
+        }
+        let tokens = self.meta_i64("last_context_tokens");
+        let Some(gate) = judge::context_fold(mode, &mut self.fold_state, &self.items, tokens)
+        else {
+            return;
+        };
+        if !gate.record {
+            return;
+        }
+        let a = &gate.analysis;
+        let mut rec = Map::new();
+        rec.insert("mode".into(), json!(gate.mode.as_str()));
+        rec.insert("outcome".into(), json!(gate.outcome));
+        rec.insert("applied".into(), json!(gate.applied));
+        rec.insert("backend".into(), json!("rules"));
+        rec.insert("context_tokens".into(), json!(gate.context_tokens));
+        rec.insert("range_start".into(), json!(a.range_start));
+        rec.insert("range_end".into(), json!(a.range_end));
+        rec.insert("range_items".into(), json!(a.range_items));
+        rec.insert("foldable_tokens_est".into(), json!(a.foldable_tokens));
+        rec.insert("would_save_tokens_est".into(), json!(a.would_save_tokens));
+        rec.insert("anchor_tokens_est".into(), json!(a.anchor_tokens));
+        rec.insert("total_tokens_est".into(), json!(a.total_tokens));
+        rec.insert(
+            "summary_ratio_percent".into(),
+            json!(crate::fold::SUMMARY_RATIO_PERCENT),
+        );
+        self.judge_record(judge::FOLD, rec);
+    }
+
     fn session_model(&self) -> String {
         self.cfg
             .get("model")
@@ -4797,17 +4997,64 @@ impl Agent {
             let mut applied = false;
             let mut reason = "rules-backend";
             let mut fallback_error: Option<String> = None;
+            // Instincts shadow fields: the would-be lesson's identity, plus promotion
+            // candidacy when the same trigger was captured under another project.
+            let project_id = memory::project_id_for_cwd(&cwd);
+            let (trigger_text, _) = memory::lesson_text(&user_text);
+            let duplicate = memory::duplicate_of(&lessons, &user_text)
+                .or_else(|| memory::same_trigger(&lessons, &trigger_text))
+                .cloned();
+            let promote_projects = memory::trigger_projects(&lessons, &trigger_text, &project_id);
+            rec.insert("project_id".into(), json!(project_id));
+            rec.insert(
+                "scope".into(),
+                json!(if project_id.is_empty() {
+                    "global"
+                } else {
+                    "project"
+                }),
+            );
+            if promote_projects.len() >= 2 {
+                rec.insert("would_promote".into(), json!(true));
+                rec.insert("promote_projects".into(), json!(promote_projects));
+            }
+            let evolve = memory::evolve_candidates(&lessons);
+            if !evolve.is_empty() {
+                rec.insert("would_evolve".into(), json!(true));
+                rec.insert(
+                    "evolve_domains".into(),
+                    json!(evolve.iter().map(|(d, _)| d.clone()).collect::<Vec<_>>()),
+                );
+            }
             if memory::explicit_standing_rule(&user_text) {
                 // The user explicitly said to remember a standing rule; capture it
                 // deterministically instead of asking the model arm, which scored an
                 // explicit "记住：以后…" preference at p=0.05 in shadow trial.
                 rec.insert("kind".into(), json!("preference"));
                 rec.insert("preference".into(), json!(true));
-                if memory::duplicate_of(&lessons, &user_text).is_some() {
+                rec.insert("source".into(), json!("explicit-rule"));
+                if let Some(existing) = &duplicate {
                     outcome = "duplicate";
                     reason = "already-stored";
+                    rec.insert("lesson_id".into(), json!(existing.id));
+                    rec.insert("confidence_before".into(), json!(existing.confidence));
+                    rec.insert(
+                        "confidence_after".into(),
+                        json!(memory::clamp_confidence(
+                            existing.confidence + memory::CONFIDENCE_STEP_UP
+                        )),
+                    );
+                    rec.insert("would_reinforce".into(), json!(true));
+                    if capture_mode == judge::Mode::Active {
+                        let mut updated = existing.clone();
+                        updated.reinforce();
+                        if store.append(&updated).is_ok() {
+                            rec.insert("reinforced".into(), json!(true));
+                        }
+                    }
                 } else if capture_mode == judge::Mode::Active {
-                    let lesson = memory::new_lesson(&user_text, &cwd);
+                    let lesson = memory::new_lesson_with_source(&user_text, &cwd, "explicit-rule");
+                    rec.insert("confidence".into(), json!(lesson.confidence));
                     match store.append(&lesson) {
                         Ok(()) => {
                             outcome = "applied";
@@ -4825,6 +5072,7 @@ impl Agent {
                 } else {
                     outcome = "would-capture";
                     reason = "explicit-standing-rule";
+                    rec.insert("confidence".into(), json!(memory::CONFIDENCE_DEFAULT));
                 }
             } else if model_arm {
                 let state = json!({
@@ -4866,11 +5114,30 @@ impl Agent {
                         };
                         if let Some(kind) = kind {
                             rec.insert("kind".into(), json!(kind));
-                            if memory::duplicate_of(&lessons, &user_text).is_some() {
+                            rec.insert("source".into(), json!("judge"));
+                            if let Some(existing) = &duplicate {
                                 outcome = "duplicate";
                                 reason = "already-stored";
+                                rec.insert("lesson_id".into(), json!(existing.id));
+                                rec.insert("confidence_before".into(), json!(existing.confidence));
+                                rec.insert(
+                                    "confidence_after".into(),
+                                    json!(memory::clamp_confidence(
+                                        existing.confidence + memory::CONFIDENCE_STEP_UP
+                                    )),
+                                );
+                                rec.insert("would_reinforce".into(), json!(true));
+                                if capture_mode == judge::Mode::Active {
+                                    let mut updated = existing.clone();
+                                    updated.reinforce();
+                                    if store.append(&updated).is_ok() {
+                                        rec.insert("reinforced".into(), json!(true));
+                                    }
+                                }
                             } else if capture_mode == judge::Mode::Active {
-                                let lesson = memory::new_lesson(&user_text, &cwd);
+                                let lesson =
+                                    memory::new_lesson_with_source(&user_text, &cwd, "judge");
+                                rec.insert("confidence".into(), json!(lesson.confidence));
                                 match store.append(&lesson) {
                                     Ok(()) => {
                                         outcome = "applied";
@@ -4888,6 +5155,7 @@ impl Agent {
                             } else {
                                 outcome = "would-capture";
                                 reason = "model-judge";
+                                rec.insert("confidence".into(), json!(memory::CONFIDENCE_DEFAULT));
                             }
                         } else {
                             reason = if v_corr == judge::Verdict::Unsure
@@ -4987,6 +5255,22 @@ impl Agent {
                             .collect();
                         rec.insert("candidates".into(), json!(candidates.len()));
                         rec.insert("selected".into(), json!(selected_ids));
+                        let low_confidence: Vec<String> = selected
+                            .iter()
+                            .filter(|l| l.confidence < memory::CONFIDENCE_INJECT_THRESHOLD)
+                            .map(|l| l.id.clone())
+                            .collect();
+                        if !low_confidence.is_empty() {
+                            // Shadow threshold: ledger only, injection unchanged.
+                            rec.insert("would_skip_low_confidence".into(), json!(low_confidence));
+                        }
+                        rec.insert(
+                            "selected_confidence".into(),
+                            json!(selected
+                                .iter()
+                                .map(|l| (l.id.clone(), json!(l.confidence)))
+                                .collect::<Map<String, Value>>()),
+                        );
                         rec.insert("probability".into(), Value::Object(probs));
                         rec.insert("verdict".into(), Value::Object(verdicts));
                         rec.insert("lessons".into(), Value::Array(selected_lessons));
@@ -5002,6 +5286,7 @@ impl Agent {
                                 let mut updated = lesson.clone();
                                 updated.recalled += 1;
                                 updated.updated = memory::now();
+                                updated.last_seen = updated.updated;
                                 let _ = store.append(&updated);
                             }
                             let lines: Vec<String> = selected
@@ -5117,6 +5402,22 @@ impl Agent {
                 }
                 rec.insert("applied_ids".into(), json!(applied_ids));
                 rec.insert("not_applied_ids".into(), json!(not_applied_ids));
+                if !not_applied_ids.is_empty() {
+                    rec.insert("would_penalize".into(), json!(not_applied_ids));
+                    rec.insert(
+                        "confidence_after".into(),
+                        json!(recalled
+                            .iter()
+                            .filter(|l| not_applied_ids.contains(&l.id))
+                            .map(|l| (
+                                l.id.clone(),
+                                json!(memory::clamp_confidence(
+                                    l.confidence - memory::CONFIDENCE_STEP_DOWN
+                                ))
+                            ))
+                            .collect::<Map<String, Value>>()),
+                    );
+                }
                 rec.insert("probability".into(), Value::Object(probs));
                 rec.insert("verdict".into(), Value::Object(verdicts));
                 if mode == judge::Mode::Active {
@@ -5128,6 +5429,9 @@ impl Agent {
                         let mut updated = snapshot.clone();
                         if applied_ids.contains(&original.id) {
                             updated.applied += 1;
+                        }
+                        if not_applied_ids.contains(&original.id) {
+                            updated.penalize();
                         }
                         if settings.retire_after > 0
                             && updated.status == "active"
@@ -7437,10 +7741,13 @@ struct SessionLock {
 
 impl SessionLock {
     fn acquire(path: &Path, root: &Path) -> AgentResult<Self> {
+        // read+write, not append: LockFileEx needs GENERIC_READ or GENERIC_WRITE,
+        // and append only grants FILE_APPEND_DATA on Windows (os error 5).
         let file = std::fs::OpenOptions::new()
             .create(true)
-            .read(cfg!(windows))
-            .append(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
             .open(path)?;
         if crate::osutil::can_lock() {
             match crate::osutil::lock_file(&file, true, false) {
@@ -8042,7 +8349,7 @@ mod tests {
 
     #[tokio::test]
     async fn judge_test_log_folds_only_in_active_mode_and_records_each_decision() {
-        let command = "printf 'Tests: 2 passed, 2 total\\n'; i=0; while [ $i -lt 40 ]; do i=$((i+1)); echo \"Progress: $i%\"; done; : npm test";
+        let command = "npm() { :; }; printf 'Tests: 2 passed, 2 total\\n'; i=0; while [ $i -lt 40 ]; do i=$((i+1)); echo \"Progress: $i%\"; done; npm test";
         let extra = |mode: &str| {
             json!({
                 "shell": "bash",
@@ -8605,6 +8912,181 @@ mod tests {
         assert_eq!(records[0]["usage_percent"], 80);
         assert!(records[0]["saved_chars"].as_u64().unwrap() > 6000);
         assert!(meta(&h).get("forgotten").is_none());
+    }
+
+    #[tokio::test]
+    async fn context_forget_ccr_shadow_writes_nothing_active_stores_and_projects() {
+        let big = format!("ccr head\n{}", "z".repeat(forget::CCR_MIN_CHARS));
+        // Shadow: would-save ledgered, original sent, no archive written.
+        let (h, _work) = session(
+            "ccr-shadow",
+            json!({"context_window": 1000000,
+                   "judge": {"modes": {judge::FORGET: "shadow"}}}),
+        );
+        let mut agent = agent_at(&h);
+        agent.start().unwrap();
+        agent.items = forget_fixture_items(&big);
+        agent.save_transcript(true);
+        agent.meta.insert("last_context_tokens".into(), json!(1000));
+        let wire: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let wire2 = wire.clone();
+        agent.send_override = Some(Arc::new(move |agent, _, _| {
+            wire2
+                .lock()
+                .unwrap()
+                .push(Value::Array(agent.request_items().into_owned()));
+            Ok(say("done"))
+        }));
+        assert_eq!(agent.run_turn(false).await.unwrap().0, "done");
+        let sent = serde_json::to_string(&wire.lock().unwrap()[0]).unwrap();
+        assert!(sent.contains("ccr head"), "shadow sends the original");
+        assert!(!sent.contains("stored at log/outputs/ccr-"));
+        let records = judge_records(&h);
+        assert_eq!(records.len(), 1, "{records:?}");
+        assert_eq!(records[0]["outcome"], "would-forget");
+        assert_eq!(records[0]["ccr_candidates"], 1);
+        assert!(
+            records[0]["ccr_saved_chars"].as_u64().unwrap() > (forget::CCR_MIN_CHARS - 300) as u64
+        );
+        let outputs = h.join("log").join("outputs");
+        let ccr_files: Vec<_> = std::fs::read_dir(&outputs)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .filter(|e| e.file_name().to_string_lossy().starts_with("ccr-"))
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert!(ccr_files.is_empty(), "shadow writes no archive");
+        assert!(meta(&h).get("ccr_stored").is_none());
+
+        // Active: archive written, placeholder projected, meta remembers it,
+        // transcript keeps the original.
+        let (h, _work) = session(
+            "ccr-active",
+            json!({"context_window": 1000000,
+                   "judge": {"modes": {judge::FORGET: "active"}}}),
+        );
+        let mut agent = agent_at(&h);
+        agent.start().unwrap();
+        agent.items = forget_fixture_items(&big);
+        agent.save_transcript(true);
+        agent.meta.insert("last_context_tokens".into(), json!(1000));
+        let wire: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let wire2 = wire.clone();
+        agent.send_override = Some(Arc::new(move |agent, _, _| {
+            wire2
+                .lock()
+                .unwrap()
+                .push(Value::Array(agent.request_items().into_owned()));
+            Ok(say("done"))
+        }));
+        assert_eq!(agent.run_turn(false).await.unwrap().0, "done");
+        let sent = serde_json::to_string(&wire.lock().unwrap()[0]).unwrap();
+        assert!(
+            sent.contains("stored at log/outputs/ccr-"),
+            "active projects the placeholder: {sent:.200}"
+        );
+        assert!(sent.contains("head: ccr head"));
+        let stored = transcript(&h);
+        assert_eq!(
+            stored
+                .iter()
+                .find(|i| i["type"] == "function_call_output")
+                .unwrap()["output"],
+            json!(big),
+            "transcript keeps the original"
+        );
+        let archive = judge_records(&h)[0]["ccr_calls"][0]["archive"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let archived = std::fs::read_to_string(h.join(&archive)).unwrap();
+        assert_eq!(archived, big, "archive is retrievable verbatim");
+        assert!(meta(&h).get("ccr_stored").is_some());
+    }
+
+    #[tokio::test]
+    async fn compact_suggest_shadow_ledgers_without_injecting_active_injects() {
+        // Shadow via the judge default (no per-decision entry): would-suggest is
+        // ledgered, nothing is injected into the outgoing items.
+        let (h, _work) = session(
+            "compact-shadow",
+            json!({"context_window": 1000000,
+                   "compaction": {"enabled": true, "threshold_tokens": 256000},
+                   "judge": {"modes": {"default": "shadow", judge::FORGET: "off"}}}),
+        );
+        let mut agent = agent_at(&h);
+        agent.start().unwrap();
+        agent.items = forget_fixture_items("small");
+        agent.save_transcript(true);
+        agent
+            .meta
+            .insert("last_context_tokens".into(), json!(220000));
+        let wire: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let wire2 = wire.clone();
+        agent.send_override = Some(Arc::new(move |agent, _, _| {
+            wire2
+                .lock()
+                .unwrap()
+                .push(Value::Array(agent.request_items().into_owned()));
+            Ok(say("done"))
+        }));
+        assert_eq!(agent.run_turn(false).await.unwrap().0, "done");
+        let sent = serde_json::to_string(&wire.lock().unwrap()[0]).unwrap();
+        assert!(
+            !sent.contains("approaching the compaction threshold"),
+            "shadow must not inject: {sent}"
+        );
+        let records: Vec<Value> = judge_records(&h)
+            .into_iter()
+            .filter(|r| r["decision"] == judge::COMPACT_SUGGEST)
+            .collect();
+        assert_eq!(records.len(), 1, "{records:?}");
+        assert_eq!(records[0]["outcome"], "would-suggest");
+        assert_eq!(records[0]["applied"], false);
+        assert_eq!(records[0]["signal"], "size");
+        assert_eq!(records[0]["context_tokens"], 220000);
+        assert_eq!(records[0]["compaction_threshold"], 256000);
+        assert_eq!(records[0]["suggest_threshold"], 217600);
+        assert_eq!(records[0]["headroom"], 36000);
+
+        // Active: the advisory note is injected and the row says applied.
+        let (h, _work) = session(
+            "compact-active",
+            json!({"context_window": 1000000,
+                   "compaction": {"enabled": true, "threshold_tokens": 256000},
+                   "judge": {"modes": {judge::COMPACT_SUGGEST: "active"}}}),
+        );
+        let mut agent = agent_at(&h);
+        agent.start().unwrap();
+        agent.items = forget_fixture_items("small");
+        agent.save_transcript(true);
+        agent
+            .meta
+            .insert("last_context_tokens".into(), json!(220000));
+        let wire: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let wire2 = wire.clone();
+        agent.send_override = Some(Arc::new(move |agent, _, _| {
+            wire2
+                .lock()
+                .unwrap()
+                .push(Value::Array(agent.request_items().into_owned()));
+            Ok(say("done"))
+        }));
+        assert_eq!(agent.run_turn(false).await.unwrap().0, "done");
+        let sent = serde_json::to_string(&wire.lock().unwrap()[0]).unwrap();
+        assert!(
+            sent.contains("approaching the compaction threshold"),
+            "active must inject the advisory note: {sent}"
+        );
+        let records: Vec<Value> = judge_records(&h)
+            .into_iter()
+            .filter(|r| r["decision"] == judge::COMPACT_SUGGEST)
+            .collect();
+        assert_eq!(records.len(), 1, "{records:?}");
+        assert_eq!(records[0]["outcome"], "applied");
+        assert_eq!(records[0]["applied"], true);
     }
 
     #[tokio::test]
@@ -10401,7 +10883,7 @@ mod tests {
 
     #[tokio::test]
     async fn judge_test_log_model_arm_selects_candidates_in_active_and_shadow() {
-        let command = "i=0; while [ $i -lt 30 ]; do i=$((i+1)); echo \"PASS panel-case-$i (15ms)\"; done; echo 'Tests: 30 passed, 30 total'; : npm test";
+        let command = "npm() { :; }; i=0; while [ $i -lt 30 ]; do i=$((i+1)); echo \"PASS panel-case-$i (15ms)\"; done; echo 'Tests: 30 passed, 30 total'; npm test";
         let judge_cfg = |mode: &str| {
             json!({
                 "shell": "bash",
@@ -10497,7 +10979,7 @@ mod tests {
 
     #[tokio::test]
     async fn judge_test_log_model_failure_falls_back_to_the_rules_arm() {
-        let command = "i=0; while [ $i -lt 40 ]; do i=$((i+1)); echo \"Progress: $i%\"; done; echo 'PASS panel-case-1 (15ms)'; echo 'Tests: 1 passed, 1 total'; : npm test";
+        let command = "npm() { :; }; i=0; while [ $i -lt 40 ]; do i=$((i+1)); echo \"Progress: $i%\"; done; echo 'PASS panel-case-1 (15ms)'; echo 'Tests: 1 passed, 1 total'; npm test";
         let (h, _work) = session(
             "testlog-model-fallback",
             json!({

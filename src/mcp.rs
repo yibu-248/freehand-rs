@@ -1164,7 +1164,7 @@ fn socket_path_in(name: &str, spec: &Map<String, Value>, home: &Path, tempdir: &
         "env": env,
     });
     let digest = Sha256::digest(py_json_dumps(&signature, true, true).as_bytes());
-    let sig: String = digest.iter().take(6).map(|b| format!("{b:02x}")).collect();
+    let sig = crate::osutil::hex_lower(&digest[..6]);
     let root = home.join("mcp");
     if !root.exists() {
         let _ = std::fs::create_dir_all(&root);

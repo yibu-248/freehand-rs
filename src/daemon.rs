@@ -312,9 +312,12 @@ fn acquire_ensure_lock(path: &Path) -> Result<EnsureLock, DaemonError> {
     }
     // std opens files close-on-exec on Unix, so the daemon child spawn_daemon starts does
     // not inherit this fd and cannot keep the lock held after ensure returns.
+    // read+write, not append: LockFileEx needs GENERIC_READ/WRITE on Windows.
     let file = std::fs::OpenOptions::new()
         .create(true)
-        .append(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
         .open(path)?;
     // Blocking exclusive, as fcntl.flock(LOCK_EX) is; closing the file (dropping the
     // guard) releases it. A failure leaves the start unserialized, as in

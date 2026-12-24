@@ -10,6 +10,17 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+/// Lowercase hexadecimal in one allocation (no per-byte `format!` strings).
+pub(crate) fn hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
 pub const WINDOWS: bool = cfg!(windows);
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
@@ -191,7 +202,7 @@ pub fn windows_session_lock_path(session_dir: &Path, home: &Path) -> PathBuf {
     use sha2::{Digest as _, Sha256};
     let where_ = normcase_abspath(session_dir);
     let digest = Sha256::digest(where_.as_bytes());
-    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    let hex = hex_lower(&digest);
     let name = session_dir
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -684,6 +695,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn hex_lower_encodes_bytes_without_losing_leading_zeroes() {
+        let bytes: Vec<u8> = (0..=255).collect();
+        let expected: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(hex_lower(&bytes), expected);
+        assert!(hex_lower(&[]).is_empty());
     }
 
     #[test]

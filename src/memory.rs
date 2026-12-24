@@ -8,6 +8,7 @@
 //! is a no-op (capture skips, recall selects nothing, applied records nothing).
 
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -18,6 +19,27 @@ pub const TRIGGER_CHARS: usize = 200;
 pub const LESSON_CHARS: usize = 300;
 pub const DEFAULT_MAX_CANDIDATES: usize = 6;
 pub const DEFAULT_MAX_INJECTED: usize = 3;
+
+/// Instincts confidence model (ECC borrow P1, shadow first): a new lesson starts at
+/// `CONFIDENCE_DEFAULT`, a repeated capture of the same trigger adds `CONFIDENCE_STEP_UP`,
+/// an applied check that says it was not followed subtracts `CONFIDENCE_STEP_DOWN`, always
+/// clamped to [`CONFIDENCE_MIN`, `CONFIDENCE_MAX`]. Recall would only inject lessons at or
+/// above `CONFIDENCE_INJECT_THRESHOLD`; while shadow that is ledger-only
+/// (`would-skip-low-confidence`), injection itself is unchanged.
+pub const CONFIDENCE_DEFAULT: f64 = 0.5;
+pub const CONFIDENCE_MIN: f64 = 0.3;
+pub const CONFIDENCE_MAX: f64 = 0.9;
+pub const CONFIDENCE_STEP_UP: f64 = 0.1;
+pub const CONFIDENCE_STEP_DOWN: f64 = 0.2;
+pub const CONFIDENCE_INJECT_THRESHOLD: f64 = 0.6;
+
+pub fn clamp_confidence(value: f64) -> f64 {
+    if value.is_finite() {
+        value.clamp(CONFIDENCE_MIN, CONFIDENCE_MAX)
+    } else {
+        CONFIDENCE_DEFAULT
+    }
+}
 
 /// The `memory` block of config.json: where the library lives and how many lessons one recall
 /// call considers / injects. Absent means the defaults (default file, 6 candidates, 3 injected,
@@ -136,7 +158,10 @@ pub fn default_path() -> PathBuf {
 }
 
 /// One stored lesson. `status` is `active` or `retired`; `recalled`/`applied` count the turns
-/// that brought it into context and the turns the judge said it was followed.
+/// that brought it into context and the turns the judge said it was followed. The Instincts
+/// fields (`confidence`, `scope`, `project_id`, `source`, `domain`, `evidence`, `last_seen`)
+/// are a backwards-compatible extension: old lines without them read with defaults.
+/// `domain`/`evidence` stay empty until a writer model is approved; nothing fabricates them.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Lesson {
     pub id: String,
@@ -148,6 +173,17 @@ pub struct Lesson {
     pub applied: u32,
     pub created: f64,
     pub updated: f64,
+    pub confidence: f64,
+    /// `project` (bound to `project_id`) or `global` (applies everywhere).
+    pub scope: String,
+    /// Truncated sha256 of the git remote URL (or repo root path); never the raw remote.
+    /// Empty means no project was identified, which reads as `global` scope.
+    pub project_id: String,
+    /// Capture source: `explicit-rule` (user said remember) or `judge` (model arm).
+    pub source: String,
+    pub domain: String,
+    pub evidence: Vec<String>,
+    pub last_seen: f64,
 }
 
 impl Lesson {
@@ -162,6 +198,13 @@ impl Lesson {
             "applied": self.applied,
             "created": self.created,
             "updated": self.updated,
+            "confidence": self.confidence,
+            "scope": self.scope,
+            "project_id": self.project_id,
+            "source": self.source,
+            "domain": self.domain,
+            "evidence": self.evidence,
+            "last_seen": self.last_seen,
         })
     }
 
@@ -173,6 +216,18 @@ impl Lesson {
         if id.is_empty() || trigger.trim().is_empty() || lesson.trim().is_empty() {
             return None;
         }
+        let created = obj.get("created").and_then(Value::as_f64).unwrap_or(0.0);
+        let updated = obj.get("updated").and_then(Value::as_f64).unwrap_or(0.0);
+        let project_id = obj
+            .get("project_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let scope = match obj.get("scope").and_then(Value::as_str) {
+            Some(scope @ ("project" | "global")) => scope.to_string(),
+            _ if project_id.is_empty() => "global".to_string(),
+            _ => "project".to_string(),
+        };
         Some(Lesson {
             id,
             trigger,
@@ -189,9 +244,55 @@ impl Lesson {
                 .to_string(),
             recalled: obj.get("recalled").and_then(Value::as_u64).unwrap_or(0) as u32,
             applied: obj.get("applied").and_then(Value::as_u64).unwrap_or(0) as u32,
-            created: obj.get("created").and_then(Value::as_f64).unwrap_or(0.0),
-            updated: obj.get("updated").and_then(Value::as_f64).unwrap_or(0.0),
+            created,
+            updated,
+            confidence: clamp_confidence(
+                obj.get("confidence")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(CONFIDENCE_DEFAULT),
+            ),
+            scope,
+            project_id,
+            source: obj
+                .get("source")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("judge")
+                .to_string(),
+            domain: obj
+                .get("domain")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            evidence: obj
+                .get("evidence")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            last_seen: obj
+                .get("last_seen")
+                .and_then(Value::as_f64)
+                .unwrap_or(if updated > 0.0 { updated } else { created }),
         })
+    }
+
+    /// A repeated capture of the same trigger: confidence steps up, `last_seen` refreshes.
+    pub fn reinforce(&mut self) {
+        self.confidence = clamp_confidence(self.confidence + CONFIDENCE_STEP_UP);
+        self.last_seen = now();
+        self.updated = self.last_seen;
+    }
+
+    /// An applied check said the lesson was not followed: confidence steps down.
+    pub fn penalize(&mut self) {
+        self.confidence = clamp_confidence(self.confidence - CONFIDENCE_STEP_DOWN);
+        self.last_seen = now();
+        self.updated = self.last_seen;
     }
 }
 
@@ -287,6 +388,158 @@ pub fn duplicate_of<'a>(lessons: &'a [Lesson], words: &str) -> Option<&'a Lesson
         .find(|l| l.status == "active" && normalized(&l.lesson) == wanted)
 }
 
+/// The normalized form triggers are compared in (whitespace collapsed, lowercased).
+pub fn normalized_trigger(text: &str) -> String {
+    normalized(text)
+}
+
+/// Whether an active lesson already carries the same normalized trigger.
+pub fn same_trigger<'a>(lessons: &'a [Lesson], trigger: &str) -> Option<&'a Lesson> {
+    let wanted = normalized(trigger);
+    if wanted.is_empty() {
+        return None;
+    }
+    lessons
+        .iter()
+        .find(|l| l.status == "active" && normalized(&l.trigger) == wanted)
+}
+
+/// Distinct non-empty project ids a normalized trigger has been captured under, plus
+/// `current` when given. Two or more means the lesson is a promotion candidate
+/// (`would-promote` in the ledger; scope itself is not changed while shadow).
+pub fn trigger_projects(lessons: &[Lesson], trigger: &str, current: &str) -> Vec<String> {
+    let wanted = normalized(trigger);
+    let mut projects: Vec<String> = Vec::new();
+    for lesson in lessons {
+        if normalized(&lesson.trigger) == wanted
+            && !lesson.project_id.is_empty()
+            && !projects.contains(&lesson.project_id)
+        {
+            projects.push(lesson.project_id.clone());
+        }
+    }
+    if !current.is_empty() && !projects.iter().any(|p| p == current) {
+        projects.push(current.to_string());
+    }
+    projects
+}
+
+/// Cluster-evolution candidates: groups of >= 5 active lessons sharing a non-empty domain
+/// whose triggers are pairwise similar (word-overlap coefficient >= 0.5, greedy clustering).
+/// Domain is empty until a writer model fills it, so on real data this returns nothing yet;
+/// it exists so the `would-evolve` ledger check and its test are ready when domains land.
+pub fn evolve_candidates(lessons: &[Lesson]) -> Vec<(String, Vec<String>)> {
+    let mut by_domain: HashMap<&str, Vec<&Lesson>> = HashMap::new();
+    for lesson in lessons {
+        if lesson.status == "active" && !lesson.domain.trim().is_empty() {
+            by_domain
+                .entry(lesson.domain.trim())
+                .or_default()
+                .push(lesson);
+        }
+    }
+    let mut out = Vec::new();
+    for (domain, group) in by_domain {
+        let mut clusters: Vec<Vec<&Lesson>> = Vec::new();
+        for lesson in group {
+            let words = words_of(&lesson.trigger);
+            let placed = clusters.iter_mut().find(|cluster| {
+                let seed = words_of(&cluster[0].trigger);
+                let overlap = words.intersection(&seed).count();
+                let smaller = words.len().min(seed.len());
+                smaller > 0 && overlap as f64 / smaller as f64 >= 0.5
+            });
+            match placed {
+                Some(cluster) => cluster.push(lesson),
+                None => clusters.push(vec![lesson]),
+            }
+        }
+        for cluster in clusters {
+            if cluster.len() >= 5 {
+                out.push((
+                    domain.to_string(),
+                    cluster.iter().map(|l| l.id.clone()).collect(),
+                ));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// The project identity for `cwd`: truncated sha256 of the git remote URL (same repo,
+/// same id across machines), else of the repo root path, else empty (global). The raw
+/// remote URL is never stored. Non-repo directories have no project identity.
+pub fn project_id_for_cwd(cwd: &str) -> String {
+    if cwd.trim().is_empty() {
+        return String::new();
+    }
+    let mut dir = PathBuf::from(cwd);
+    loop {
+        let git = dir.join(".git");
+        if git.exists() {
+            if let Some(url) = git_remote_url(&git) {
+                let normalized = url.trim().trim_end_matches('/').trim_end_matches(".git");
+                if !normalized.is_empty() {
+                    return hash_id(&format!("remote:{normalized}"));
+                }
+            }
+            let root = std::fs::canonicalize(&dir).unwrap_or(dir);
+            return hash_id(&format!("root:{}", root.to_string_lossy()));
+        }
+        if !dir.pop() {
+            return String::new();
+        }
+    }
+}
+
+fn hash_id(text: &str) -> String {
+    let digest = Sha256::digest(text.as_bytes());
+    crate::osutil::hex_lower(&digest[..8])
+}
+
+/// The first remote URL in a `.git` dir's config (origin preferred), following a
+/// `gitdir:` pointer file for worktrees/submodules. Best-effort, read-only.
+fn git_remote_url(git: &Path) -> Option<String> {
+    let git_dir = if git.is_dir() {
+        git.to_path_buf()
+    } else {
+        let text = std::fs::read_to_string(git).ok()?;
+        let target = text.trim().strip_prefix("gitdir:")?.trim();
+        let target = PathBuf::from(target);
+        if target.is_absolute() {
+            target
+        } else {
+            git.parent()?.join(target)
+        }
+    };
+    let config = std::fs::read_to_string(git_dir.join("config")).ok()?;
+    let mut first: Option<String> = None;
+    let mut in_origin = false;
+    let mut in_remote = false;
+    for line in config.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_origin = line == "[remote \"origin\"]";
+            in_remote = line.starts_with("[remote ");
+            continue;
+        }
+        if in_remote {
+            if let Some(url) = line.strip_prefix("url").and_then(|rest| {
+                rest.trim_start()
+                    .strip_prefix('=')
+                    .map(|u| u.trim().to_string())
+            }) {
+                if in_origin {
+                    return Some(url);
+                }
+                first.get_or_insert(url);
+            }
+        }
+    }
+    first
+}
+
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
 pub fn now() -> f64 {
@@ -303,8 +556,13 @@ pub fn new_id() -> String {
 }
 
 pub fn new_lesson(words: &str, cwd: &str) -> Lesson {
+    new_lesson_with_source(words, cwd, "judge")
+}
+
+pub fn new_lesson_with_source(words: &str, cwd: &str, source: &str) -> Lesson {
     let (trigger, lesson) = lesson_text(words);
     let ts = now();
+    let project_id = project_id_for_cwd(cwd);
     Lesson {
         id: new_id(),
         trigger,
@@ -315,6 +573,17 @@ pub fn new_lesson(words: &str, cwd: &str) -> Lesson {
         applied: 0,
         created: ts,
         updated: ts,
+        confidence: CONFIDENCE_DEFAULT,
+        scope: if project_id.is_empty() {
+            "global".to_string()
+        } else {
+            "project".to_string()
+        },
+        project_id,
+        source: source.to_string(),
+        domain: String::new(),
+        evidence: Vec::new(),
+        last_seen: ts,
     }
 }
 
@@ -585,5 +854,112 @@ mod tests {
         let (trigger, lesson) = lesson_text("  Use\ttabs  ");
         assert_eq!(trigger, "Use tabs");
         assert_eq!(lesson, "Use tabs");
+    }
+    #[test]
+    fn old_lessons_without_instincts_fields_read_with_defaults() {
+        let old = json!({
+            "id": "l1", "trigger": "run tests", "lesson": "run tests",
+            "cwd": "C:/proj", "status": "active", "recalled": 2, "applied": 1,
+            "created": 100.0, "updated": 200.0
+        });
+        let lesson = Lesson::from_value(&old).unwrap();
+        assert_eq!(lesson.confidence, CONFIDENCE_DEFAULT);
+        assert_eq!(lesson.scope, "global");
+        assert_eq!(lesson.project_id, "");
+        assert_eq!(lesson.source, "judge");
+        assert_eq!(lesson.domain, "");
+        assert!(lesson.evidence.is_empty());
+        assert_eq!(lesson.last_seen, 200.0);
+        // Out-of-range confidence clamps; a valid scope survives the round trip.
+        let mut value = lesson.to_value();
+        value["confidence"] = json!(5.0);
+        value["scope"] = json!("project");
+        value["project_id"] = json!("abcd1234");
+        let reread = Lesson::from_value(&value).unwrap();
+        assert_eq!(reread.confidence, CONFIDENCE_MAX);
+        assert_eq!(reread.scope, "project");
+        assert_eq!(reread.project_id, "abcd1234");
+    }
+
+    #[test]
+    fn confidence_evolution_steps_and_clamps() {
+        let mut lesson = new_lesson("Always run cargo test", "");
+        assert_eq!(lesson.confidence, 0.5);
+        assert_eq!(lesson.scope, "global");
+        lesson.reinforce();
+        assert!((lesson.confidence - 0.6).abs() < 1e-9);
+        for _ in 0..10 {
+            lesson.reinforce();
+        }
+        assert_eq!(lesson.confidence, CONFIDENCE_MAX);
+        lesson.penalize();
+        assert!((lesson.confidence - 0.7).abs() < 1e-9);
+        for _ in 0..10 {
+            lesson.penalize();
+        }
+        assert_eq!(lesson.confidence, CONFIDENCE_MIN);
+        assert!(lesson.last_seen >= lesson.created);
+    }
+
+    #[test]
+    fn promotion_and_evolve_candidates_are_ledger_only_signals() {
+        let mut a = new_lesson("Always run cargo test before done", "");
+        a.id = "a".into();
+        a.project_id = "proj-a".into();
+        a.scope = "project".into();
+        let projects = trigger_projects(
+            std::slice::from_ref(&a),
+            "always   RUN cargo test before done",
+            "proj-b",
+        );
+        assert_eq!(projects.len(), 2);
+        assert!(same_trigger(
+            std::slice::from_ref(&a),
+            "Always run cargo test before done"
+        )
+        .is_some());
+
+        // Empty domain never evolves; five similar same-domain lessons do.
+        assert!(evolve_candidates(std::slice::from_ref(&a)).is_empty());
+        let group: Vec<Lesson> = (0..5)
+            .map(|i| {
+                let mut l = new_lesson("run cargo test before claiming done", "");
+                l.id = format!("l{i}");
+                l.domain = "testing".into();
+                l
+            })
+            .collect();
+        let candidates = evolve_candidates(&group);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].0, "testing");
+        assert_eq!(candidates[0].1.len(), 5);
+    }
+
+    #[test]
+    fn project_id_hashes_remote_without_storing_it() {
+        let base = std::env::temp_dir().join(format!("fh-memory-proj-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::write(
+            repo.join(".git").join("config"),
+            "[remote \"origin\"]\n\turl = https://github.com/example/demo.git\n",
+        )
+        .unwrap();
+        let sub = repo.join("src");
+        std::fs::create_dir_all(&sub).unwrap();
+        let id = project_id_for_cwd(sub.to_str().unwrap());
+        assert_eq!(id.len(), 16);
+        assert!(!id.contains("github"));
+        assert_eq!(id, project_id_for_cwd(repo.to_str().unwrap()));
+        // No remote: repo-root hash, still stable and non-empty.
+        std::fs::write(repo.join(".git").join("config"), "[core]\n").unwrap();
+        let root_id = project_id_for_cwd(repo.to_str().unwrap());
+        assert_eq!(root_id.len(), 16);
+        assert_ne!(root_id, id);
+        // Outside any repo: global (empty).
+        assert_eq!(project_id_for_cwd(base.to_str().unwrap()), "");
+        assert_eq!(project_id_for_cwd(""), "");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
