@@ -7,8 +7,9 @@ same CLI, TUI, web UI, MCP/ACP, session/auth/snapshot file formats
 
 - Single binary, ~16 MB; web assets embedded, no Python runtime needed
   (except the optional Copilot bridge, still an external Python subprocess).
-- 454 tests; see [REWRITE.md](REWRITE.md) for the subsystem mapping,
-  phase log, and known deviations.
+- See [REWRITE.md](REWRITE.md) for the subsystem mapping and known deviations,
+  and [DOWNSTREAM-DEVELOPMENT.md](DOWNSTREAM-DEVELOPMENT.md) for the Windows ACP
+  integration, preserved downstream features, and upstream-update procedure.
 
 ## Build
 
@@ -24,9 +25,9 @@ The shell tool defaults to `cmd.exe /D /S /C`; set `shell` in config.json (or
 `FREEHAND_SHELL`) to `bash` (Git Bash/MSYS2), `powershell` or `cmd` to override.
 Integrated terminals run on ConPTY (PowerShell, or `$SHELL` when set); file locks,
 process-tree stops and junction handling follow upstream's Windows support
-(e0e19cf). ACP `session/new` currently accepts only an empty `mcpServers` list
-on Windows; session MCP servers and the Copilot Python bridge are not ported to
-Windows yet. Builds on Windows; cross builds verified:
+(e0e19cf). ACP session MCP servers are supported on Windows through local named
+pipes; the optional Copilot Python bridge remains an external subprocess and is
+not a full Rust port. Builds on Windows; cross builds verified:
 `x86_64-unknown-linux-musl` (static), `x86_64-pc-windows-gnu`,
 `aarch64-unknown-linux-musl`. Desktop (Electron shell) bundles the Rust binary
 via `desktop/scripts/bundle-cli.js`.

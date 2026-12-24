@@ -4,6 +4,10 @@ This downstream source checkpoint keeps usable improvements independently of
 whether upstream accepts their pull requests. It is not a new upstream release
 or a claim of complete cross-platform validation.
 
+The complete downstream feature inventory, commit map, merge procedure, and current
+review limits are in [DOWNSTREAM-DEVELOPMENT.md](DOWNSTREAM-DEVELOPMENT.md). This
+file remains the shorter deployment and rollback reference.
+
 ## Repository layout
 
 - `upstream`: the original project, used for fetching changes and PR bases.
@@ -16,6 +20,10 @@ The initial integration baseline is
 `25e99b66b38f34ae8125d4a954db9ae1b402ebf8`.
 
 ## Included source changes
+
+This is the short deployment-oriented summary. See
+[DOWNSTREAM-DEVELOPMENT.md](DOWNSTREAM-DEVELOPMENT.md) for the complete source
+feature inventory and commit-by-commit preservation rules.
 
 1. Windows session lock access: grant the read access required by the existing
    lock operation while retaining append semantics.
