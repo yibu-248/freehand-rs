@@ -25,8 +25,9 @@ Git conventions:
 - `upstream` is the Rust author's repository; `origin` is our Fork.
 - `main` remains the Rust upstream baseline and is not the long-lived Windows
   integration branch.
-- `integration/windows-acp` is the maintained downstream branch. At this
-  review it points to `486b63d3eafcff7a29e054cad1567b8ffaf7b784`.
+- `integration/windows-acp` is the maintained downstream branch. Use
+  `git log -1` for its current head; the source and update-monitor state
+  immediately before this guide was `486b63d3eafcff7a29e054cad1567b8ffaf7b784`.
 - The Rust baseline is `25e99b66b38f34ae8125d4a954db9ae1b402ebf8`, recorded in
   `scripts/upstream-sources.json`.
 - The official Python reference is `v0.1.6`, reference commit
@@ -220,8 +221,9 @@ credentials, user transcripts, gateway keys, or the installed executable.
 
 ## 3. Complete downstream commit inventory
 
-From Rust upstream baseline `25e99b6` to the integration branch, preserve these
-commits. Do not inspect only the final diff:
+From Rust upstream baseline `25e99b6` to the source/update-monitor state before
+this guide, preserve the following 13 feature and maintenance commits. Do not
+inspect only the final diff:
 
 | Order | Commit | Type | Purpose |
 |---:|---|---|---|
@@ -240,7 +242,8 @@ commits. Do not inspect only the final diff:
 | 13 | `486b63d` | ci | Two-upstream update monitor |
 
 The integration branch is already pushed to our Fork and was clean after this
-review.
+review. The documentation commit containing this file is intentionally not
+hard-coded in the inventory; use `git log -1` to identify the current HEAD.
 
 ## 4. Safe upstream-update workflow
 
