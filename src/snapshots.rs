@@ -1890,11 +1890,36 @@ impl Snapshots {
         commit: &str,
         changes: Option<Vec<(String, String)>>,
     ) -> Result<Vec<(String, String)>> {
+        let selected = changes.is_some();
         let changes = match changes {
             Some(changes) => changes,
             None => self.changes_since(commit)?,
         };
         self.check_restore(&changes)?;
+        // A selective restore never owns a folder's children or an untracked
+        // replacement for a missing file. Check the whole batch before writing.
+        if selected {
+            for (status, path) in &changes {
+                match std::fs::symlink_metadata(self.workdir.join(path)) {
+                    Ok(meta)
+                        if meta.is_dir() && !crate::osutil::is_link(&self.workdir.join(path)) =>
+                    {
+                        return err(format!(
+                            "Cannot restore {path}: a folder is in the way. No files were changed."
+                        ));
+                    }
+                    Ok(_) if status == "D" => {
+                        return err(format!(
+                            "Cannot restore {path}: the current file is not in the snapshot."
+                        ));
+                    }
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                        return err(format!("Cannot inspect {path} before restore: {e}"));
+                    }
+                    _ => {}
+                }
+            }
+        }
         let plan = self.checkout_plan(&[(
             commit.to_string(),
             changes
@@ -1911,7 +1936,7 @@ impl Snapshots {
             self.check_restore(std::slice::from_ref(&(status.clone(), path.clone())))?;
             if status == "A" {
                 self.remove(path);
-            } else {
+            } else if !selected {
                 self.clear_dir(path);
                 to_checkout.push(path.clone());
             }
@@ -2895,6 +2920,39 @@ mod tests {
             assert_eq!(contents(&work), before, "{operation}");
             assert_eq!(snaps.entries(), entries, "{operation}");
         }
+    }
+
+    #[test]
+    fn official_sync_selected_restore_leaves_replacement_folders_and_files_alone() {
+        let (_root, work, snaps, _env) = setup("restore-selected-obstacle");
+        let first = work.join("a.txt");
+        let second = work.join("b.txt");
+        std::fs::write(&first, "original").unwrap();
+        std::fs::write(&second, "original").unwrap();
+        let commit = snaps.checkpoint("before replacement").unwrap();
+        std::fs::write(&first, "changed").unwrap();
+        std::fs::remove_file(&second).unwrap();
+        std::fs::create_dir(&second).unwrap();
+        std::fs::write(second.join("child"), "must survive").unwrap();
+        let result = snaps.restore_paths(&commit, &["a.txt".into(), "b.txt".into()]);
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("folder is in the way"));
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "changed");
+        assert_eq!(
+            std::fs::read_to_string(second.join("child")).unwrap(),
+            "must survive"
+        );
+        let changes = vec![("D".to_string(), "a.txt".to_string())];
+        let result = snaps.restore_inner(&commit, Some(changes));
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("not in the snapshot"));
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "changed");
+        snaps.restore_paths(&commit, &["a.txt".into()]).unwrap();
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "original");
     }
 
     #[test]
