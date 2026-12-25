@@ -1188,6 +1188,20 @@ fn edit_tokens(value: &Value, out: &mut Vec<(char, String)>) {
     }
 }
 
+fn image_message(item: &Value) -> bool {
+    if item.get("role").and_then(Value::as_str) != Some("user")
+        || item
+            .get("type")
+            .is_some_and(|v| !v.is_null() && v != "message")
+    {
+        return false;
+    }
+    let mut parts = Vec::new();
+    edit_tokens(&item["content"], &mut parts);
+    parts.iter().any(|(kind, _)| *kind == 'i')
+        && parts.iter().all(|(kind, _)| matches!(kind, 'i' | 't'))
+}
+
 pub fn viewed_images(before: &[Value], after: &[Value]) -> Option<Vec<Map<String, Value>>> {
     let mut a = Vec::new();
     let mut b = Vec::new();
@@ -2802,7 +2816,6 @@ impl Agent {
             self.transcript_stat = stat;
             return;
         }
-        let tail: Vec<Value> = self.items[self.saved_len.min(self.items.len())..].to_vec();
         let parsed = transcript_items(&raw);
         let items = match parsed {
             Ok(items) => items,
@@ -2821,19 +2834,24 @@ impl Agent {
             trace.edit(self.meta_i64("turn"), when, &old, &items);
         }
         let new_len = items.len();
-        self.items = items;
-        self.items.extend(tail.iter().cloned());
+        let tail_len = self.items.len() - old.len();
+        // An image viewed by a tool belongs after the tool's output, not before
+        // the current turn's reasoning. Measure the edit against the disk copy.
+        let append_view = when == "mid-turn"
+            && new_len > before
+            && items[..before] == old
+            && items[before..].iter().all(image_message);
         self.transcript_load_error = None;
         self.transcript_sha = sha_hex(&raw);
         self.transcript_stat = stat;
         self.edited_pending = true;
         self.meta_inc("transcript_edits", 1);
-        let kept = if tail.is_empty() {
+        let kept = if tail_len == 0 || append_view {
             String::new()
         } else {
             format!(
                 "; the {} items of the current turn were appended after them",
-                tail.len()
+                tail_len
             )
         };
         self.notes.push(format!(
@@ -2842,16 +2860,23 @@ impl Agent {
         let t0 = self
             .context_est
             .unwrap_or_else(|| self.meta_i64("last_context_tokens"));
-        let (t1, i0, i1) = estimate_tokens(t0, &old, &self.items[..new_len]);
+        let (t1, i0, i1) = estimate_tokens(t0, &old, &items);
         self.context_est = t1;
         let viewed = if when != "between turns" {
-            viewed_images(&old, &self.items[..new_len])
+            viewed_images(&old, &items)
                 .map(|sizes| Value::Array(sizes.into_iter().map(Value::Object).collect()))
         } else {
             None
         };
+        if append_view {
+            self.items.extend(items.into_iter().skip(before));
+        } else {
+            let mut edited = items;
+            edited.extend(self.items.drain(old.len()..));
+            self.items = edited;
+        }
         let fields = json!({
-            "when": when, "items_before": before, "items_after": new_len, "tail": tail.len(),
+            "when": when, "items_before": before, "items_after": new_len, "tail": tail_len,
             "bytes_before": self.saved_bytes, "bytes_after": raw.len(),
             "tokens_before": if t0 != 0 { json!(t0) } else { Value::Null },
             "tokens_after_est": t1, "images_before": i0, "images_after": i1, "viewed": viewed
@@ -7085,13 +7110,28 @@ impl Agent {
                 .unwrap_or(true);
             let (new_items, calls, reply) = self.provider_digest(&resp, keep_reasoning);
             let incomplete = resp.get("status").and_then(Value::as_str) == Some("incomplete");
-            if calls.is_empty() && reply.trim().is_empty() && !incomplete {
+            let empty = calls.is_empty() && reply.trim().is_empty() && !incomplete;
+            let transformations = resp.get("input_transformations");
+            if truthy(transformations) {
+                self.journal(
+                    "input_transformations",
+                    obj(json!({"entries": transformations})),
+                );
+            }
+            let removed = match (self.provider, transformations) {
+                (Provider::Responses, Some(Value::Array(entries))) => {
+                    Responses::removed_reasoning_ids(entries, if empty { &[] } else { &new_items })
+                }
+                _ => HashSet::new(),
+            };
+            if empty {
                 empty_replies += 1;
                 self.items.extend(
                     new_items
                         .into_iter()
                         .filter(|item| item.get("role").and_then(Value::as_str) == Some("user")),
                 );
+                Responses::prune_removed_reasoning(&mut self.items, &removed);
                 self.save_transcript(true);
                 self.save_meta();
                 if empty_replies >= 3 {
@@ -7128,12 +7168,6 @@ impl Agent {
             }
             if !reply.is_empty() {
                 self.journal("assistant", obj(json!({"text": reply})));
-            }
-            if truthy(resp.get("input_transformations")) {
-                self.journal(
-                    "input_transformations",
-                    obj(json!({"entries": resp["input_transformations"]})),
-                );
             }
             for (index, call) in calls.iter().enumerate() {
                 let k = index + 1;
@@ -7242,6 +7276,7 @@ impl Agent {
                 );
             }
             self.load_transcript_if_edited("mid-turn");
+            Responses::prune_removed_reasoning(&mut self.items, &removed);
             self.flush_notes();
             if self
                 .cfg
@@ -9247,6 +9282,65 @@ mod tests {
                 .as_str()
                 .is_some_and(|t| t.contains("the model response was cut off"))
         }));
+    }
+
+    #[tokio::test]
+    async fn official_sync_removals_before_retry_and_after_reply() {
+        let (h, _work) = session("removed", json!({}));
+        let mut agent = agent_at(&h);
+        let empty = json!({"status":"completed", "model":"fake", "usage":usage(),
+            "output": [{"type":"reasoning", "id":"old", "encrypted_content":"unused"}],
+            "input_transformations":[{"action":"removed","type":"reasoning","id":"old"}]});
+        let mut answer = say("done");
+        answer["input_transformations"] = json!([
+            {"action":"removed","type":"reasoning","id":"stale"},
+            {"action":"removed","type":"reasoning","id":"r0"}
+        ]);
+        let (_, seen) = scripted(&mut agent, vec![Ok(empty), Ok(answer)]);
+        agent.start().unwrap();
+        for id in ["old", "stale"] {
+            agent
+                .items
+                .push(json!({"type":"reasoning","id":id,"encrypted_content":"fixture"}));
+        }
+        agent.save_transcript(true);
+        agent.submit("hi", vec![], true, true).await.unwrap();
+        let requests = seen.lock().unwrap();
+        let has = |items: &[Value], id: &str| items.iter().any(|it| it["id"] == id);
+        assert!(has(requests[0]["items"].as_array().unwrap(), "old"));
+        assert!(!has(requests[1]["items"].as_array().unwrap(), "old"));
+        assert!(has(requests[1]["items"].as_array().unwrap(), "stale"));
+        assert!(!has(&transcript(&h), "stale"));
+        assert!(has(&transcript(&h), "r0"));
+    }
+
+    #[tokio::test]
+    async fn official_sync_only_append_mid_turn_image_views_after_tail() {
+        let (h, _work) = session("image-order", json!({}));
+        let mut agent = agent_at(&h);
+        agent.start().unwrap();
+        let image = json!({"type":"message", "role":"user", "content":[
+            {"type":"input_text", "text":"view"}, {"type":"input_image", "image_url":"data:,fixture"}]});
+        let text = json!({"role":"user", "content":"text only"});
+        let tail = json!({"type":"function_call_output", "call_id":"c", "output":"ok"});
+        for (when, extra, append) in [
+            ("mid-turn", &image, true),
+            ("mid-turn", &text, false),
+            ("before the call", &image, false),
+        ] {
+            agent.items = vec![text.clone()];
+            agent.save_transcript(true);
+            agent.items.push(tail.clone());
+            std::fs::write(
+                h.join("transcript.json"),
+                json!({"items":[text, extra]}).to_string(),
+            )
+            .unwrap();
+            agent.load_transcript_if_edited(when);
+            assert_eq!(agent.items.len(), 3);
+            assert_eq!(agent.items[if append { 1 } else { 2 }], tail);
+            assert_eq!(&agent.items[if append { 2 } else { 1 }], extra);
+        }
     }
 
     #[tokio::test]

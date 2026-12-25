@@ -848,12 +848,16 @@ impl Responses {
                 }
                 Some("message") if get_str(it, "role") == Some("user") => kept.push(it.clone()),
                 Some("message") => {
-                    kept.push(json!({
+                    let mut message = json!({
                         "type": "message",
                         "role": get(it, "role").cloned().unwrap_or_else(|| json!("assistant")),
                         "id": get(it, "id").cloned().unwrap_or(Value::Null),
                         "content": get(it, "content").cloned().unwrap_or_else(|| json!([])),
-                    }));
+                    });
+                    if let Some(phase) = get_str(it, "phase").filter(|s| !s.is_empty()) {
+                        message["phase"] = json!(phase);
+                    }
+                    kept.push(message);
                     text.push_str(&text_parts(get(it, "content")));
                 }
                 Some("function_call") => {
@@ -878,6 +882,40 @@ impl Responses {
             })
             .collect();
         (kept, calls, text)
+    }
+
+    /// Only discard reasoning the server explicitly removed from its input.
+    /// A new response can reuse an ID; never invalidate that output.
+    pub fn removed_reasoning_ids<'a>(
+        entries: &'a [Value],
+        retained_output: &[Value],
+    ) -> HashSet<&'a str> {
+        let mut removed: HashSet<_> = entries
+            .iter()
+            .filter(|v| {
+                get_str(v, "type") == Some("reasoning") && get_str(v, "action") == Some("removed")
+            })
+            .filter_map(|v| get_str(v, "id").filter(|id| !id.is_empty()))
+            .collect();
+        if !removed.is_empty() {
+            for item in retained_output {
+                if get_str(item, "type") == Some("reasoning") {
+                    if let Some(id) = get_str(item, "id") {
+                        removed.remove(id);
+                    }
+                }
+            }
+        }
+        removed
+    }
+
+    pub fn prune_removed_reasoning(items: &mut Vec<Value>, removed: &HashSet<&str>) {
+        if !removed.is_empty() {
+            items.retain(|it| {
+                get_str(it, "type") != Some("reasoning")
+                    || !get_str(it, "id").is_some_and(|id| removed.contains(id))
+            });
+        }
     }
 
     pub fn open_calls(items: &[Value]) -> Vec<Value> {
@@ -6009,6 +6047,37 @@ mod tests {
         let plan_body = Responses::body(&agent, true);
         assert_eq!(plan_body["stream"], json!(true));
         assert!(plan_body.get("max_output_tokens").is_none());
+    }
+
+    #[test]
+    fn official_sync_responses_phase_and_removed_reasoning() {
+        let resp = json!({"output": [
+            {"type":"message", "phase":"commentary"},
+            {"type":"message", "phase":"final_answer"},
+            {"type":"message", "phase":""}, {"type":"message", "phase":null},
+            {"type":"message", "phase":false},
+            {"type":"reasoning", "id":"new", "encrypted_content":"fixture"}
+        ]});
+        let (kept, _, _) = Responses::digest(&resp, true);
+        assert_eq!(kept[0]["phase"], "commentary");
+        assert_eq!(kept[1]["phase"], "final_answer");
+        assert!(kept[2..5].iter().all(|v| v.get("phase").is_none()));
+        let entries = [
+            json!({"type":"reasoning", "action":"removed", "id":"old"}),
+            json!({"type":"reasoning", "action":"removed", "id":"new"}),
+            json!({"type":"reasoning", "action":"kept", "id":"kept"}),
+            json!({"type":"message", "action":"removed", "id":"other"}),
+            json!({"type":"reasoning", "action":"removed", "id":""}),
+            Value::Null,
+        ];
+        let removed = Responses::removed_reasoning_ids(&entries, &kept);
+        assert_eq!(removed, HashSet::from(["old"]));
+        let mut items = vec![
+            json!({"type":"message", "id":"old"}),
+            json!({"type":"reasoning", "id":"old"}),
+        ];
+        Responses::prune_removed_reasoning(&mut items, &removed);
+        assert_eq!(items, vec![json!({"type":"message", "id":"old"})]);
     }
 
     #[test]
