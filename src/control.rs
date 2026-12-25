@@ -1571,9 +1571,10 @@ impl Controller {
                 let provider = route
                     .get("provider")
                     .and_then(Value::as_str)
-                    .unwrap_or_default();
+                    .unwrap_or_default()
+                    .to_owned();
                 if !provider.is_empty() && provider != agent.provider.name() {
-                    agent.switch_api(model, provider, route)?;
+                    agent.switch_api(model, &provider, route)?;
                 }
             }
             agent.cfg.insert("model".into(), json!(model));
