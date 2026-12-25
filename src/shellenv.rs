@@ -123,6 +123,65 @@ pub fn filter_env(env: Vec<(String, String)>, policy: Option<&Value>) -> Vec<(St
     out
 }
 
+/// Git for Windows normally puts only its launcher on PATH. Let CMD children
+/// find the bundled text tools last, never overriding an explicit PATH policy.
+/// Inspect only local install layouts already on PATH, not cwd or the registry.
+#[cfg(windows)]
+pub(crate) fn append_git_tools(env: &mut [(String, String)], policy: Option<&Value>) {
+    use std::path::{Component, Prefix};
+
+    if let Some(policy) = policy {
+        if policy.get("windows_git_tools") == Some(&Value::Bool(false))
+            || policy
+                .get("set")
+                .and_then(Value::as_object)
+                .is_some_and(|set| set.keys().any(|k| k.eq_ignore_ascii_case("PATH")))
+        {
+            return;
+        }
+    }
+    let Some((_, path)) = env
+        .iter_mut()
+        .rev()
+        .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
+    else {
+        return;
+    };
+    let dirs: Vec<_> = std::env::split_paths(&*path).collect();
+    for dir in &dirs {
+        let Some(Component::Prefix(prefix)) = dir.components().next() else {
+            continue;
+        };
+        if !dir.is_absolute() || !matches!(prefix.kind(), Prefix::Disk(_)) {
+            continue;
+        }
+        if !dir
+            .file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case("cmd") || n.eq_ignore_ascii_case("bin"))
+            || !dir.join("git.exe").is_file()
+        {
+            continue;
+        }
+        let Some(root) = dir.parent() else { continue };
+        let tools = root.join("usr").join("bin");
+        if !root.join("cmd").join("git.exe").is_file()
+            || !tools.join("msys-2.0.dll").is_file()
+            || dirs
+                .iter()
+                .any(|d| d.as_os_str().eq_ignore_ascii_case(tools.as_os_str()))
+        {
+            return;
+        }
+        if let Ok(extra) = std::env::join_paths([tools]) {
+            if !path.ends_with(';') {
+                path.push(';');
+            }
+            path.push_str(&extra.to_string_lossy());
+        }
+        return;
+    }
+}
+
 /// Python `[str(p) for p in (policy.get(key) or []) if isinstance(p, str)]`: only string
 /// entries count. A bare string value iterates as its characters and a dict as its keys,
 /// which is what Python would do with those (malformed) shapes, so mirror it.
@@ -334,6 +393,47 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[cfg(windows)]
+    #[test]
+    fn git_tools_only_extend_an_inherited_child_path_once() {
+        use std::{env, fs};
+        let base = env::temp_dir().join(format!("git tools;{}", std::process::id()));
+        fs::create_dir(&base).unwrap();
+        let cmd = base.join("cmd");
+        let tools = base.join("usr").join("bin");
+        fs::create_dir_all(&cmd).unwrap();
+        fs::create_dir_all(&tools).unwrap();
+        fs::write(cmd.join("git.exe"), []).unwrap();
+        let prefix = base.join("first");
+        let path = env::join_paths([&prefix, &cmd])
+            .unwrap()
+            .into_string()
+            .unwrap();
+        let orig = vec![("Path".to_owned(), path)];
+        let mut child = orig.clone();
+        append_git_tools(&mut child, None);
+        assert_eq!(child, orig); // incomplete installation
+        fs::write(tools.join("msys-2.0.dll"), []).unwrap();
+        for policy in [
+            json!({"set":{"pAtH":"pinned"}}),
+            json!({"windows_git_tools": false}),
+        ] {
+            append_git_tools(&mut child, Some(&policy));
+            assert_eq!(child, orig);
+        }
+        let mut excluded = filter_env(orig.clone(), Some(&json!({"exclude":["Path"]})));
+        append_git_tools(&mut excluded, None);
+        assert!(excluded.is_empty());
+        append_git_tools(&mut child, Some(&json!({"set":{"TEMP":"tmp"}})));
+        append_git_tools(&mut child, None);
+        assert_eq!(
+            env::split_paths(&child[0].1).collect::<Vec<_>>(),
+            [prefix, cmd, tools]
+        );
+        assert!(child[0].1.starts_with(&orig[0].1));
+        fs::remove_dir_all(base).unwrap();
+    }
+
     fn env() -> Vec<(String, String)> {
         [
             ("HOME", "/home/u"),
@@ -395,9 +495,14 @@ mod tests {
             let out = filter_env(env(), Some(&json!({"inherit": inherit})));
             assert_eq!(out, env());
         }
-        // Core matching is exact-case: a lowercase "home" is not HOME.
+        // On Windows the same name may also be spelled home or Home.
         let env = vec![("home".to_string(), "/x".to_string())];
-        assert!(filter_env(env, Some(&json!({"inherit": "core"}))).is_empty());
+        let out = filter_env(env.clone(), Some(&json!({"inherit": "core"})));
+        if cfg!(windows) {
+            assert_eq!(out, env);
+        } else {
+            assert!(out.is_empty());
+        }
     }
 
     #[test]

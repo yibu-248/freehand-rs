@@ -2434,27 +2434,39 @@ fn shell_script(command: &mut std::process::Command, args: &[String], script: &s
 fn shell_output(bytes: &[u8]) -> String {
     #[cfg(windows)]
     if std::str::from_utf8(bytes).is_err() {
-        // Redirected cmd output normally uses the OEM code page. Never
-        // reinterpret valid UTF-8 from modern tools or the command header.
-        #[link(name = "kernel32")]
-        extern "system" {
-            fn MultiByteToWideChar(
-                cp: u32,
-                flags: u32,
-                src: *const u8,
-                len: i32,
-                dst: *mut u16,
-                cap: i32,
-            ) -> i32;
-        }
-        if let Ok(len) = i32::try_from(bytes.len()) {
-            let mut out = vec![0u16; bytes.len()];
-            // SAFETY: both buffers are live for len elements; CP_OEMCP = 1.
-            let n =
-                unsafe { MultiByteToWideChar(1, 0, bytes.as_ptr(), len, out.as_mut_ptr(), len) };
-            if n > 0 {
-                return String::from_utf16_lossy(&out[..n as usize]);
+        // stdout and stderr share one file. An OEM diagnostic from CMD must
+        // not cause us to reinterpret UTF-8 emitted by a different program.
+        let mut text = String::with_capacity(bytes.len());
+        for line in bytes.split_inclusive(|b| matches!(*b, b'\r' | b'\n')) {
+            match std::str::from_utf8(line) {
+                Ok(s) => text.push_str(s),
+                Err(_) => text.push_str(&oem_output(line)),
             }
+        }
+        return text;
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+#[cfg(windows)]
+fn oem_output(bytes: &[u8]) -> String {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn MultiByteToWideChar(
+            cp: u32,
+            flags: u32,
+            src: *const u8,
+            len: i32,
+            dst: *mut u16,
+            cap: i32,
+        ) -> i32;
+    }
+    if let Ok(len) = i32::try_from(bytes.len()) {
+        let mut out = vec![0u16; bytes.len()];
+        // SAFETY: both buffers are live for len elements; CP_OEMCP = 1.
+        let n = unsafe { MultiByteToWideChar(1, 0, bytes.as_ptr(), len, out.as_mut_ptr(), len) };
+        if n > 0 {
+            return String::from_utf16_lossy(&out[..n as usize]);
         }
     }
     String::from_utf8_lossy(bytes).into_owned()
@@ -6165,6 +6177,10 @@ impl Agent {
         }
         let t1 = Instant::now();
         let (shell, shell_args, _shell_label) = shell_invocation(&self.cfg);
+        #[cfg(windows)]
+        if shell_args == ["/D", "/S", "/C"] {
+            shellenv::append_git_tools(&mut env, self.cfg.get("shell_environment_policy"));
+        }
         let mut file = std::fs::File::create(&outfile)?;
         writeln!(file, "$ {cmd}")?;
         file.flush()?;
@@ -8022,6 +8038,42 @@ mod tests {
             !work.join("should-not-exist.txt").exists(),
             "child process survived taskkill /T"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_shell_mixed_utf8_and_oem_lines() {
+        let oem = b"\xd6\xd0\xce\xc4";
+        let bytes = [
+            "检查代码\r\n".as_bytes(),
+            oem,
+            "\r项目切换\n".as_bytes(),
+            oem,
+        ]
+        .concat();
+        let legacy = oem_output(oem);
+        assert_eq!(
+            shell_output(&bytes),
+            format!("检查代码\r\n{legacy}\r项目切换\n{legacy}")
+        );
+        assert_eq!(shell_output(b""), "");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_shell_keeps_utf8_before_failure_and_reports_real_exit() {
+        let (h, work) = session("mixed-output", json!({"shell": "cmd"}));
+        std::fs::write(work.join("utf8.txt"), "待办项目\r\n").unwrap();
+        std::fs::write(work.join("legacy.txt"), b"\xd6\xd0\xce\xc4\r\n").unwrap();
+        let mut agent = agent_at(&h);
+        agent.start().unwrap();
+        let args = obj(json!({"command": "type utf8.txt && type legacy.txt 1>&2 && exit /b 17"}));
+        let out = agent.tool_bash(&args, 1).await.unwrap();
+        assert!(out.starts_with("待办项目\r\n"), "{out}");
+        assert!(out.contains("[exit 17,"), "{out}");
+        assert!(std::fs::read(agent.out_path(1))
+            .unwrap()
+            .ends_with(b"\xd6\xd0\xce\xc4\r\n"));
     }
 
     #[cfg(windows)]

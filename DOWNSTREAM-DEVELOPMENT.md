@@ -190,6 +190,20 @@ same file is not a reason to discard them.
   the syntax of the selected shell; complex nested commands should use a clear
   script or explicit PowerShell invocation.
 
+**CMD execution compatibility (downstream):** For the shell tool, if an inherited
+PATH points at a local Git for Windows cmd or bin directory, the child can use
+the installation's usr/bin tools (e.g. cut and sed) at the end of PATH. This
+exposes the entire bundled directory, not just those examples. Disable with
+`{"shell_environment_policy": {"windows_git_tools": false}}`. An explicitly set
+or filtered-out PATH is left alone. No command rewrites, installation, probes
+by subprocess, retries or changes to model prompts/tool definitions. No change
+to PowerShell, Bash, the host PATH or exit status handling. This is not a source
+of ripgrep. Mixed CMD output now preserves UTF-8 lines and falls back to the OEM
+code page only for invalid lines (CR/LF delimiters); raw logs remain unchanged.
+Separate encodings within the same line are not inferred. Coverage:
+shellenv::tests::git_tools_only_extend_an_inherited_child_path_once and
+`agent::tests::windows_shell_*` (mixed capture and real nonzero exit).
+
 ### 2.10 Windows deployment and temporary-directory rules
 
 These are deployment rules, not machine settings that belong in Git:
