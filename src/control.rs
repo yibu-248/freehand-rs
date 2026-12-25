@@ -1555,6 +1555,38 @@ impl Controller {
         self.inner.agent_cfg()
     }
 
+    /// Apply model/effort overrides for one resumed run without changing config.json.
+    /// Provider switches are handled in-memory because the selected model may be
+    /// routed to a different API by the configured gateway.
+    pub fn apply_run_overrides(&self, overrides: &Map<String, Value>) -> Result<(), String> {
+        let mut agent = self.inner.agent.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(model) = overrides
+            .get("model")
+            .and_then(Value::as_str)
+            .filter(|model| !model.is_empty())
+        {
+            let cfg = agent.cfg.clone();
+            if let Some(gateway) = cfg.get("gateway").and_then(Value::as_object) {
+                let route = session::gateway_route(model, gateway);
+                let provider = route
+                    .get("provider")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if !provider.is_empty() && provider != agent.provider.name() {
+                    agent.switch_api(model, provider, route)?;
+                }
+            }
+            agent.cfg.insert("model".into(), json!(model));
+            let changes = session::model_changes(&agent.cfg, model);
+            agent.cfg.extend(changes);
+        }
+        for (key, value) in overrides {
+            agent.cfg.insert(key.clone(), value.clone());
+        }
+        agent.load_prompt();
+        Ok(())
+    }
+
     pub fn fresh(&self) -> bool {
         self.inner.state().fresh
     }

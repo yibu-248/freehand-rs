@@ -1474,6 +1474,25 @@ impl Server {
         let opened = (|| -> Result<Arc<Conversation>, DispatchError> {
             let ctl =
                 Arc::new(Controller::new(&directory, &cwd).map_err(|_| DispatchError::Other)?);
+            if load {
+                let mut run_overrides = Map::new();
+                for key in ["model", "modelId", "reasoning_effort", "thinkingEffort"] {
+                    if let Some(value) = params.get(key).and_then(Value::as_str) {
+                        let target = match key {
+                            "modelId" => "model",
+                            "thinkingEffort" => "reasoning_effort",
+                            _ => key,
+                        };
+                        if !value.is_empty() {
+                            run_overrides.insert(target.into(), json!(value));
+                        }
+                    }
+                }
+                if !run_overrides.is_empty() {
+                    ctl.apply_run_overrides(&run_overrides)
+                        .map_err(|_| DispatchError::Other)?;
+                }
+            }
             if ctl.locked_elsewhere() {
                 ctl.set_closed();
                 ctl.suggestions_cancel();

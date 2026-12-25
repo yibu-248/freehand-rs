@@ -118,6 +118,14 @@ pub fn home() -> PathBuf {
     path
 }
 
+/// The operating-system user home, independent of `FREEHAND_HOME`.
+///
+/// This is used only for read-only shared resources such as `~/.agents/skills`;
+/// profile data continues to live under [`home`].
+pub fn user_home() -> PathBuf {
+    home_dir()
+}
+
 fn home_dir() -> PathBuf {
     // Path.home(): $HOME on Unix, %USERPROFILE% on Windows.
     for var in ["HOME", "USERPROFILE"] {

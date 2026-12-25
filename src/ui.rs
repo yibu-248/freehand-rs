@@ -4787,6 +4787,11 @@ impl Interactive {
         agent.steerable = true;
         hooks::attach(&mut agent, session_dir, &self.cwd);
         self.resumed = agent.start()?;
+        if self.resumed {
+            // CLI and ACP resumes use the requested model for this run only;
+            // keep the session's saved defaults intact.
+            session::apply_run_overrides(&mut agent.cfg, &self.overrides);
+        }
         self.fresh = !self.resumed || agent.items.is_empty();
         let workdir = {
             let workdir = py_str(agent.cfg.get("workdir"));

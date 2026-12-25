@@ -313,11 +313,33 @@ When the upstream author merges an equivalent PR or adds an equivalent fix:
 
 ## 5. Validation record and current limitations
 
+### Official Python review through `d1b0e38`
+
+The Microsoft source was reviewed through `microsoft/FreeHand` main at
+`d1b0e38f9e0e845c2477b9b0dd7a5a069dd87184` (33 commits after the recorded
+`e8dfbed` source pin). The following behaviors have a direct Rust equivalent and
+were ported without copying Python files:
+
+- resumed runs now apply a requested model's inferred context window and keep
+  the saved session defaults unchanged; explicit per-model windows and explicit
+  reasoning-effort overrides still win;
+- the default profile discovers `~/.agents/skills` as a read-only shared skill
+  directory, while a custom `FREEHAND_HOME` remains isolated.
+
+The official interactive-question UI, web draft-recovery workflow, additional
+folder picker, Copilot SDK event handling, and other Python Web/Desktop-only
+changes were not mechanically applied: the Rust ACP integration has no matching
+implementation layer for those features. They remain review items rather than
+being falsely marked as synchronized. The official source pin in
+`scripts/upstream-sources.json` therefore remains `e8dfbed` until the remaining
+portable behavior is reviewed and integrated.
+
 ### Fresh checks in the 2026-12-25 review
 
-- Integration branch: clean; `HEAD` matches `origin/integration/windows-acp`.
-- `upstream/main` refreshed to `2fbec8d`; overlapping files were identified for
-  manual review.
+- At the Rust merge checkpoint, the integration branch was clean and matched
+  `origin/integration/windows-acp`; the follow-up port is recorded below.
+- `upstream/main` merged through `2fbec8d`; overlapping files were resolved
+  feature-by-feature and the result was pushed to `origin/integration/windows-acp`.
 - Upstream monitor offline tests: **3 passed**.
 - `rustfmt --edition 2021 --check` on all downstream Rust files: **passed**.
 - Git whitespace check: **passed**.

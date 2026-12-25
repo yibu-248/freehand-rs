@@ -3204,9 +3204,9 @@ fn run_headless(
                 if let Err(e) = agent.start() {
                     return Ok((2, "error".to_string(), Some(e)));
                 }
-                for (k, v) in overrides {
-                    agent.cfg.insert(k.clone(), v.clone());
-                }
+                // A resumed run may select another model. Recompute its inferred
+                // context window without changing the saved session defaults.
+                session::apply_run_overrides(&mut agent.cfg, overrides);
                 let problem = session::credentials_problem(&agent.cfg).ok().flatten();
                 if let Some(problem) = problem {
                     eprintln!("{problem}");

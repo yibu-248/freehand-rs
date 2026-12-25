@@ -2006,6 +2006,26 @@ pub fn model_metadata(model: &str, cache: Option<&Map<String, Value>>) -> Map<St
     modelmetadata::clean_map(&metadata)
 }
 
+/// Apply model/effort overrides for one resumed run without writing config.json.
+///
+/// A saved context window is usually an inferred value for the old model.
+/// `model_changes` keeps an explicitly configured window, but otherwise derives
+/// the window and supported effort from the model selected for this run.
+pub fn apply_run_overrides(config: &mut Map<String, Value>, overrides: &Map<String, Value>) {
+    if let Some(model) = overrides
+        .get("model")
+        .and_then(Value::as_str)
+        .filter(|model| !model.is_empty())
+    {
+        config.insert("model".into(), json!(model));
+        let changes = model_changes(config, model);
+        config.extend(changes);
+    }
+    for (key, value) in overrides {
+        config.insert(key.clone(), value.clone());
+    }
+}
+
 /// The config.json a session started in *cwd* now would get: the settings, the gateway's route,
 /// the overrides.
 pub fn new_config(
@@ -3969,10 +3989,27 @@ pub fn front_matter(text: &str) -> Map<String, Value> {
     out
 }
 
-/// Where skills are looked for: the person's own, then (in a folder they trust) the repository's
-/// and cwd's.
+/// Shared personal skills are read-only and visible only in the default profile.
+/// Custom `FREEHAND_HOME` profiles stay isolated from the user's other profile data.
+fn shared_personal_skill_dir(profile: &Path, user_home: &Path) -> Option<PathBuf> {
+    if resolve(profile) == resolve(&user_home.join(".freehand")) {
+        Some(user_home.join(".agents").join("skills"))
+    } else {
+        None
+    }
+}
+
+/// Where skills are looked for: the profile's own, optional shared personal skills, then (in a
+/// folder they trust) the repository's and cwd's. Shared directories are never written by the
+/// harness.
 pub fn skill_dirs(cwd: &Path, project: bool) -> Vec<PathBuf> {
-    let mut dirs = vec![auth::home().join("skills")];
+    let profile = auth::home();
+    let mut dirs = vec![profile.join("skills")];
+    if let Some(shared) = shared_personal_skill_dir(&profile, &auth::user_home()) {
+        if !dirs.iter().any(|dir| resolve(dir) == resolve(&shared)) {
+            dirs.push(shared);
+        }
+    }
     if project {
         let cwd = resolve(cwd);
         let root = git_root(&cwd).unwrap_or_else(|| cwd.clone());
@@ -5221,6 +5258,44 @@ mod tests {
             std::fs::read_link(from.join("link.txt")).unwrap(),
             Path::new("real.txt")
         );
+    }
+
+    #[test]
+    fn shared_skills_are_default_profile_only() {
+        let user = PathBuf::from(r"C:\Users\tester");
+        assert_eq!(
+            shared_personal_skill_dir(&user.join(".freehand"), &user),
+            Some(user.join(".agents").join("skills"))
+        );
+        assert_eq!(
+            shared_personal_skill_dir(&user.join(".freehand-work"), &user),
+            None
+        );
+    }
+
+    #[test]
+    fn resumed_model_override_uses_its_window_but_keeps_explicit_effort() {
+        let mut config = Map::new();
+        config.insert("provider".into(), json!("openai-responses"));
+        config.insert("model".into(), json!("large"));
+        config.insert("reasoning_effort".into(), json!("medium"));
+        config.insert(
+            "model_defaults".into(),
+            json!({"context_window": null, "reasoning_effort": "medium"}),
+        );
+        config.insert(
+            "model_options".into(),
+            json!({"small": {"context_window": 272000}}),
+        );
+        let mut overrides = Map::new();
+        overrides.insert("model".into(), json!("small"));
+        apply_run_overrides(&mut config, &overrides);
+        assert_eq!(config.get("model"), Some(&json!("small")));
+        assert_eq!(config.get("context_window"), Some(&json!(272000)));
+
+        overrides.insert("reasoning_effort".into(), json!("high"));
+        apply_run_overrides(&mut config, &overrides);
+        assert_eq!(config.get("reasoning_effort"), Some(&json!("high")));
     }
 
     #[test]
