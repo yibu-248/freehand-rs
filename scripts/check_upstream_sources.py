@@ -49,6 +49,10 @@ def compare(repo: str, pinned_commit: str) -> dict:
 
 
 def comparison_lines(label: str, data: dict, pinned_commit: str, guidance: str) -> list[str]:
+    if data.get("status") == "identical":
+        return [f"{label}: no new commits since {pinned_commit[:10]}."]
+    if data.get("status") in {"behind", "diverged"}:
+        return [f"{label}: history {data['status']} relative to {pinned_commit[:10]}; review ancestry before updating."]
     ahead = data.get("ahead_by", "?")
     lines = [f"{label}: {ahead} commit(s) ahead of {pinned_commit[:10]} ({guidance})."]
     commits = data.get("commits", [])
@@ -68,8 +72,16 @@ def inspect() -> list[str]:
     if not isinstance(releases, list):
         raise ValueError("GitHub returned an unexpected official release list")
     newer = newer_releases(releases, official["release_tag"])
-    official_cmp = compare(official["repository"], official["source_commit"])
+    # Reviewing a Python change does not imply it has a Rust implementation.
+    reviewed = official.get("reviewed_commit", official["source_commit"])
+    official_cmp = compare(official["repository"], reviewed)
     rewrite_cmp = compare(rewrite["repository"], rewrite["source_commit"])
+    backlog = []
+    if reviewed != official["source_commit"]:
+        backlog.append(
+            f"Microsoft port baseline {official['source_commit'][:10]}; reviewed through {reviewed[:10]}. "
+            "Partial port only; see DOWNSTREAM-DEVELOPMENT.md section 5 for outstanding items."
+        )
     release_line = (
         "Microsoft published newer release(s): " + ", ".join(r["tag_name"] for r in newer)
         if newer
@@ -78,8 +90,9 @@ def inspect() -> list[str]:
     return [
         "Upstream update check (report only; no source, binary, or config changes):",
         release_line,
+        *backlog,
         *comparison_lines(
-            "Microsoft source", official_cmp, official["source_commit"], "review/port separately into Rust"
+            "Microsoft source", official_cmp, reviewed, "review/port separately into Rust"
         ),
         *comparison_lines(
             "Rust rewrite", rewrite_cmp, rewrite["source_commit"], "review for merge/cherry-pick conflicts"
@@ -106,7 +119,7 @@ def check() -> int:
         return 0
     for line in lines:
         print(line)
-        if "newer release(s)" in line or "commit(s) ahead" in line:
+        if "newer release(s)" in line or "commit(s) ahead" in line or "review ancestry" in line:
             print("::notice title=Upstream review needed::" + line)
     return 0
 

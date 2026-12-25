@@ -2,10 +2,11 @@
   "official": {
     "repository": "microsoft/FreeHand",
     "release_tag": "v0.1.6",
-    "source_commit": "e8dfbed8698628f766c4ee719cbe7df94e4cf20e"
+    "source_commit": "e8dfbed8698628f766c4ee719cbe7df94e4cf20e",
+    "reviewed_commit": "d1b0e38f9e0e845c2477b9b0dd7a5a069dd87184"
   },
   "rust_rewrite": {
     "repository": "hubbyhh6523/freehand-rs",
-    "source_commit": "25e99b66b38f34ae8125d4a954db9ae1b402ebf8"
+    "source_commit": "2fbec8dcb0627565960b1061dee884eed08b5499"
   }
 }
