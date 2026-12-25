@@ -119,8 +119,10 @@ used by running processes or unrelated development tasks.
 
 This repository tracks two projects which must not be confused:
 
-- `microsoft/FreeHand` is the official Python implementation. Its release tag and
-  source commit are recorded in `scripts/upstream-sources.json`.
+- `microsoft/FreeHand` is the official Python implementation. Its release tag,
+  port baseline (`source_commit`) and separate review cursor (`reviewed_commit`)
+  are recorded in `scripts/upstream-sources.json`. A zero count since review
+  does not clear the outstanding ports in `DOWNSTREAM-DEVELOPMENT.md` section 5.
 - `hubbyhh6523/freehand-rs` is an independent Rust rewrite, not a Microsoft fork.
   Its separately reviewed baseline is recorded in the same file.
 
@@ -131,12 +133,13 @@ checks as capacity allows. Changes from the Rust author's repository are a
 separate merge/cherry-pick review and may conflict with Windows ACP work.
 
 `python scripts/check_upstream_sources.py` reports both tracks without changing
-files. GitHub Actions runs this check weekly and on manual dispatch. A signal
+files. The workflow declares weekly, push and manual triggers. A signal
 means **review**, not automatic merge, build, installation, or deployment. When
 a baseline is intentionally advanced, update the matching pin only after the
 source change has been reviewed and integrated. GitHub scheduled workflows run
-only from the repository default branch; while this integration branch is not
-default, use the workflow's manual dispatch or push-triggered run for checks.
+only from the repository default branch. While the workflow exists only on
+the integration branch, rely on the local checker or branch pushes when
+Actions is enabled, not on a weekly or manual run.
 
 ## Ongoing changes and rollback
 

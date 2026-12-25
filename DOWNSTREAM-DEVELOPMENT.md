@@ -28,10 +28,12 @@ Git conventions:
 - `integration/windows-acp` is the maintained downstream branch. Use
   `git log -1` for its current head; the source and update-monitor state
   immediately before this guide was `486b63d3eafcff7a29e054cad1567b8ffaf7b784`.
-- The Rust baseline is `25e99b66b38f34ae8125d4a954db9ae1b402ebf8`, recorded in
-  `scripts/upstream-sources.json`.
+- The initial Rust baseline was `25e99b6`. All 17 commits up to `2fbec8d`
+  are ancestors of the integration branch via `b1e1a49`. The current merged
+  source pin is in `scripts/upstream-sources.json`.
 - The official Python reference is `v0.1.6`, reference commit
-  `e8dfbed8698628f766c4ee719cbe7df94e4cf20e`.
+  `e8dfbed8698628f766c4ee719cbe7df94e4cf20e`. Its `reviewed_commit` is
+  a separate comparison cursor, not a claim of feature parity.
 
 **Important:** Python commits from Microsoft cannot be merged into Rust as if
 they were Rust source. Review the behavior, map it to the Rust implementation,
@@ -216,8 +218,10 @@ credentials, user transcripts, gateway keys, or the installed executable.
 - **Commit:** `486b63d ci: monitor official and Rust upstream changes`.
 - **Behavior:** reports release and main-branch differences only. It never
   automatically merges, rebases, builds, installs, or replaces a running binary.
-  A baseline is advanced only after the relevant behavior is reviewed, ported,
-  and tested.
+  A source baseline is advanced only after the relevant behavior is reviewed,
+  ported, and tested. A review cursor can advance after triage only if the
+  outstanding work is recorded in section 5. The Fork's default branch is
+  `main`, so the schedule on the integration branch alone does not run weekly.
 
 ## 3. Complete downstream commit inventory
 
@@ -254,7 +258,10 @@ Before any merge, rebase, cherry-pick, or broad port:
 ```powershell
 git status --short --branch
 git fetch upstream main
-git log --reverse --oneline 25e99b6..integration/windows-acp
+$base = (Get-Content -Raw scripts/upstream-sources.json | ConvertFrom-Json).rust_rewrite.source_commit
+git merge-base --is-ancestor $base integration/windows-acp
+if ($LASTEXITCODE -ne 0) { throw 'Review the Rust merge history first' }
+git log --reverse --oneline "$base..integration/windows-acp"
 git push origin integration/windows-acp
 ```
 
@@ -264,11 +271,11 @@ Do not run an unattended `git pull --rebase` on the long-lived integration branc
 ### 4.2 Compare before merging
 
 ```powershell
-git diff --name-status 25e99b6..integration/windows-acp
-git diff --name-status 25e99b6..upstream/main
+git diff --name-status "$base..integration/windows-acp"
+git diff --name-status "$base..upstream/main"
 git diff --stat upstream/main...integration/windows-acp
-git log --oneline 25e99b6..upstream/main
-git log --oneline 25e99b6..integration/windows-acp
+git log --oneline "$base..upstream/main"
+git log --oneline "$base..integration/windows-acp"
 ```
 
 If both sides changed `src/acp.rs`, `src/acp_mcp.rs`, `src/agent.rs`,
@@ -284,8 +291,9 @@ not simply choose all `ours` or all `theirs`.
 3. Add an isolated regression test for every behavior selected for porting.
 4. Compare the result with section 2 to ensure Windows ACP, MCP, model options,
    and stream behavior remain intact.
-5. Advance the official reference commit only after the port is integrated and
-   tested. A reference pin is not proof that the source is already synchronized.
+5. Revisit the open work in section 5 even when the checker reports no *new*
+   commits. Record any deferrals before advancing `reviewed_commit`. Advance
+   `source_commit` only after the applicable ports are integrated and tested.
 
 ### 4.4 Handling Rust-rewrite updates
 
@@ -324,15 +332,28 @@ were ported without copying Python files:
   the saved session defaults unchanged; explicit per-model windows and explicit
   reasoning-effort overrides still win;
 - the default profile discovers `~/.agents/skills` as a read-only shared skill
-  directory, while a custom `FREEHAND_HOME` remains isolated.
+  directory, while a custom `FREEHAND_HOME` remains isolated (`7726683`);
+- `ad29ae4` ports Responses message phase replay (`b551535`), image-only
+  append ordering during a tool turn (`083f37e`), and handling of explicit
+  server removal of reasoning inputs on retries and completed turns (`c692cea`).
+  Newly returned IDs are protected. This does not alter ACP streaming or
+  the Chat, Anthropic and Copilot providers' input removal policies;
+- `fc3b193` ports the selected-file restore guard from `c6dd14f`: check the
+  whole selection before writing, refuse replacement folders and unexpected
+  files, and never clear a directory for a selected-file checkout. This is
+  **not** the full preview/recovery UI or expected-tree comparison.
 
-The official interactive-question UI, web draft-recovery workflow, additional
-folder picker, Copilot SDK event handling, and other Python Web/Desktop-only
-changes were not mechanically applied: the Rust ACP integration has no matching
-implementation layer for those features. They remain review items rather than
-being falsely marked as synchronized. The official source pin in
-`scripts/upstream-sources.json` therefore remains `e8dfbed` until the remaining
-portable behavior is reviewed and integrated.
+Open work from the reviewed range (not covered by a zero new-commit count):
+
+- Rewound-message and attachment filtering in exports (`b38991d`), terminal
+  hook pairing and folder selection (`3081418`), and the remaining recovery
+  and stale-preview semantics of `c6dd14f` need separate lifecycle tests.
+- Additional folder completion (`c735295`), interactive questions (`a7c857e`),
+  pending input/attachment recovery and Copilot overflow behavior (`09a407e`)
+  require interface- or adapter-specific handling. Web/Desktop presentation
+  changes have not been copied into the ACP backend.
+- Keep `official.source_commit` at `e8dfbed` and use `d1b0e38` only for
+  detecting changes outside this reviewed range.
 
 ### Windows validation on 2026-12-25
 
@@ -361,10 +382,27 @@ Results for the source at `bfbea33`:
   `thinkingEffort` was present. The process exited with code 0. No prompt was
   sent and no live provider was tested.
 
-**Deployment deferred:** active sessions were using the CB entry. It was not
-replaced. Both executables report the same version but have different SHA-256
-digests. The smoke result applies to the release artifact, not to the installed
-entry. Recheck active processes and artifact identity before installation.
+**Follow-up validation:** the previously blocked deployment of `bfbea33` was
+completed after releasing the old test session. Both installed ACP checks
+passed with a temporary profile and a loopback-only provider. A tool call
+without an explicit model selected the configured child model and returned
+its result to the parent. No real model endpoint or private profile was used.
+
+For `fc3b193` the Windows GNU release-mode focused tests passed **35/35**
+plus **7/7** distinct checks. These cover the four new regressions, all 12
+ACP and 10 control tests, model defaults, CMD quoting, MCP HTTP transport,
+locking and selective/full restores. This is **not** a new full-suite result.
+All 13 commits in section 3 remain ancestors of the branch. The named-pipe
+transport source is unchanged from before the merge. The monitor passed 5/5
+offline tests and a live comparison against the two recorded upstream heads.
+
+The `fc3b193` GNU release build also passed a loopback smoke before deployment.
+The installed executable matched the new release SHA-256 and retained its
+existing High integrity label and access controls. Three isolated checks on
+that installed path passed: ACP handshake and model catalog; default child
+routing and Responses replay; and the same turn with a synthetic stdio MCP
+server handling `tools/list` and `tools/call`. No live provider, actual
+workbench MCP service or production launcher token was tested.
 
 ### Local-only state that Git will not preserve
 
