@@ -5989,15 +5989,6 @@ impl TurnApp {
                     return false;
                 }
             };
-        let gate = Arc::new(AtomicBool::new(false));
-        {
-            let gate = gate.clone();
-            let ready2 = ready.clone();
-            std::thread::spawn(move || {
-                ready2.wait();
-                gate.store(true, Ordering::Relaxed);
-            });
-        }
         let mut parts: Vec<Value> = Vec::new();
         for (_, data) in images {
             let _ = export::store_image(&self.dir, data);
@@ -6013,7 +6004,7 @@ impl TurnApp {
         let ui_shared = self.ui_shared.clone();
         let outcome = {
             let mut agent = self.agent.lock().unwrap();
-            agent.tools_gate = Some(gate);
+            agent.tools_gate = Some(ready.clone());
             let mut on_cancel = move |agent: &mut Agent| {
                 let (said, said_at) = ui_shared.said.lock().unwrap().clone();
                 let cut = if agent.items.len() == said_at {

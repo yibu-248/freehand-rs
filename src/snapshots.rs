@@ -215,26 +215,34 @@ pub fn ignores_case(folder: &Path) -> bool {
         if swapped == name {
             continue;
         }
-        let Ok(own) = std::fs::symlink_metadata(path) else {
-            continue;
-        };
-        let other_path = path.with_file_name(&swapped);
-        let Ok(other) = std::fs::symlink_metadata(&other_path) else {
-            return false;
-        };
-        return same_file(&own, &other);
+        if let Some(same) = same_file(path, &path.with_file_name(&swapped)) {
+            return same;
+        }
     }
     false
 }
 
 #[cfg(unix)]
-fn same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+fn same_file(path: &Path, swapped: &Path) -> Option<bool> {
     use std::os::unix::fs::MetadataExt as _;
-    (a.dev(), a.ino()) == (b.dev(), b.ino())
+    let a = std::fs::symlink_metadata(path).ok()?;
+    Some(std::fs::symlink_metadata(swapped).is_ok_and(|b| (a.dev(), a.ino()) == (b.dev(), b.ino())))
 }
-#[cfg(not(unix))]
-fn same_file(_a: &std::fs::Metadata, _b: &std::fs::Metadata) -> bool {
-    false
+
+#[cfg(windows)]
+fn same_file(path: &Path, swapped: &Path) -> Option<bool> {
+    // Windows canonicalization returns the on-disk spelling. Don't follow links or
+    // junctions: different entries could point at the same target.
+    if crate::osutil::is_link(path) || crate::osutil::is_link(swapped) {
+        return None;
+    }
+    let actual = std::fs::canonicalize(path).ok()?;
+    Some(std::fs::canonicalize(swapped).is_ok_and(|other| other == actual))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn same_file(_path: &Path, _swapped: &Path) -> Option<bool> {
+    Some(false)
 }
 
 fn now() -> f64 {
@@ -469,33 +477,45 @@ struct State {
     fail_next_add: bool,
 }
 
-/// `threading.Event` as `checkpoint_async` returns it.
-#[derive(Clone)]
-pub struct SnapshotEvent(Arc<(Mutex<bool>, Condvar)>);
+/// One completion signal for synchronous checkpoint ordering and async tool calls.
+#[derive(Clone, Default)]
+pub struct SnapshotEvent(Arc<SnapshotSignal>);
+
+#[derive(Default)]
+struct SnapshotSignal {
+    done: Mutex<bool>,
+    condvar: Condvar,
+    notify: tokio::sync::Notify,
+}
 
 impl SnapshotEvent {
-    fn new() -> Self {
-        SnapshotEvent(Arc::new((Mutex::new(false), Condvar::new())))
-    }
     fn set(&self) {
-        let (lock, cvar) = &*self.0;
-        *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
-        cvar.notify_all();
+        *self.0.done.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        self.0.condvar.notify_all();
+        self.0.notify.notify_waiters();
     }
     pub fn is_set(&self) -> bool {
-        *self.0 .0.lock().unwrap_or_else(|e| e.into_inner())
+        *self.0.done.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    pub async fn wait_async(&self) {
+        // Subscribe before checking the latch: notify_waiters can race the first poll,
+        // and a subagent may start waiting after the snapshot has already finished.
+        let ready = self.0.notify.notified();
+        if !self.is_set() {
+            ready.await;
+        }
     }
     pub fn wait(&self) {
-        let (lock, cvar) = &*self.0;
-        let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut done = self.0.done.lock().unwrap_or_else(|e| e.into_inner());
         while !*done {
-            done = cvar.wait(done).unwrap_or_else(|e| e.into_inner());
+            done = self.0.condvar.wait(done).unwrap_or_else(|e| e.into_inner());
         }
     }
     pub fn wait_timeout(&self, timeout: Duration) -> bool {
-        let (lock, cvar) = &*self.0;
-        let done = lock.lock().unwrap_or_else(|e| e.into_inner());
-        let (done, _) = cvar
+        let done = self.0.done.lock().unwrap_or_else(|e| e.into_inner());
+        let (done, _) = self
+            .0
+            .condvar
             .wait_timeout_while(done, timeout, |d| !*d)
             .unwrap_or_else(|e| e.into_inner());
         *done
@@ -1054,7 +1074,7 @@ impl Snapshots {
             .map(|p| p.to_path_buf())
             .unwrap_or_default();
         let guard = crate::session::checkpointing(&session_dir)?;
-        let done = SnapshotEvent::new();
+        let done = SnapshotEvent::default();
         let snaps = self.clone();
         let label = label.to_string();
         let event = done.clone();
@@ -2675,18 +2695,24 @@ mod tests {
         let sess = root.join("home/sessions/s1");
         std::fs::create_dir_all(work.join("sub")).unwrap();
         std::fs::create_dir_all(&sess).unwrap();
-        std::fs::write(work.join("*.txt"), "star0\n").unwrap();
+        // A Windows filename cannot contain '*'. The bracket glob would also match b.txt
+        // if Git interpreted it as a pattern instead of the one literal path to restore.
+        let glob = if cfg!(windows) { "[ab].txt" } else { "*.txt" };
+        std::fs::write(work.join("b.txt"), "b0\n").unwrap();
+        std::fs::write(work.join(glob), "star0\n").unwrap();
         std::fs::write(work.join("sub/b.txt"), "b0\n").unwrap();
         let snaps = Snapshots::new(&sess, &work);
         let c1 = snaps.checkpoint("turn 1").unwrap();
-        std::fs::write(work.join("*.txt"), "star-agent\n").unwrap();
+        std::fs::write(work.join(glob), "star-agent\n").unwrap();
         finish(&snaps, &c1);
         std::fs::write(work.join("sub/b.txt"), "b-human\n").unwrap();
+        std::fs::write(work.join("b.txt"), "other-human\n").unwrap();
         snaps.restore_to(&c1, true, false).unwrap();
         assert_eq!(
-            std::fs::read_to_string(work.join("*.txt")).unwrap(),
-            "star0\n"
+            std::fs::read_to_string(work.join("b.txt")).unwrap(),
+            "other-human\n"
         );
+        assert_eq!(std::fs::read_to_string(work.join(glob)).unwrap(), "star0\n");
         assert_eq!(
             std::fs::read_to_string(work.join("sub/b.txt")).unwrap(),
             "b-human\n"
@@ -3040,6 +3066,23 @@ mod tests {
         std::fs::write(work.join("a.txt"), "a2").unwrap();
         snaps.undo(false, false).unwrap();
         assert_eq!(std::fs::read_to_string(work.join("a.txt")).unwrap(), "a1");
+    }
+
+    #[tokio::test]
+    async fn checkpoint_event_releases_all_waiters_and_stays_ready() {
+        use futures_util::poll;
+        let event = SnapshotEvent::default();
+        let child = event.clone();
+        let parent_wait = event.wait_async();
+        let child_wait = child.wait_async();
+        tokio::pin!(parent_wait, child_wait);
+        assert!(poll!(&mut parent_wait).is_pending());
+        assert!(poll!(&mut child_wait).is_pending());
+        event.set();
+        assert!(poll!(&mut parent_wait).is_ready());
+        assert!(poll!(&mut child_wait).is_ready());
+        assert!(poll!(std::pin::pin!(event.wait_async())).is_ready());
+        assert!(event.wait_timeout(Duration::ZERO));
     }
 
     #[test]

@@ -3685,15 +3685,6 @@ fn turn(inner: &Arc<Inner>, text: &str, images: &[(String, Vec<u8>)]) -> bool {
         }
     };
     inner.state().last_snap = Some(ready.clone());
-    let gate = Arc::new(AtomicBool::new(false));
-    {
-        let gate = Arc::clone(&gate);
-        let ready = ready.clone();
-        std::thread::spawn(move || {
-            ready.wait();
-            gate.store(true, Ordering::SeqCst);
-        });
-    }
     let mut parts: Vec<Value> = Vec::new();
     for (_, data) in images {
         let _ = export::store_image(&inner.dir, data);
@@ -3727,7 +3718,7 @@ fn turn(inner: &Arc<Inner>, text: &str, images: &[(String, Vec<u8>)]) -> bool {
     let kept: Arc<Mutex<bool>> = Arc::new(Mutex::new(false));
     let outcome = {
         let mut agent = inner.agent.lock().unwrap_or_else(|e| e.into_inner());
-        agent.tools_gate = Some(gate);
+        agent.tools_gate = Some(ready.clone());
         let weak = inner.weak();
         let kept = Arc::clone(&kept);
         let mut on_cancel = move |agent: &mut Agent| {

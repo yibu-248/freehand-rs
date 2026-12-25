@@ -17,7 +17,6 @@ use std::future::Future;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -422,15 +421,18 @@ pub fn tool_specs(user: &str) -> Vec<Value> {
 /// `description` argument: nobody is watching the commands go by. spawn_subagent
 /// keeps its (optional) description either way.
 pub fn tool_specs_for(user: &str, subagents: bool, interactive: bool) -> Vec<Value> {
-    let bash_description = if cfg!(windows) {
-        format!(
-            "Run a shell command (cmd.exe /D /S /C by default, or the shell configured as shell in config.json, e.g. bash or PowerShell) as {user} in the workdir from config.json. Returns combined stdout+stderr and the exit code; the process tree is killed after timeout_s seconds (default from config.json). For a job that should keep running, start it detached and redirect output to a file, then read the file later."
+    let (shell, target) = if cfg!(windows) {
+        (
+            "configured shell (default cmd.exe /D /S /C)",
+            "process tree",
         )
     } else {
-        format!(
-            "Run a bash command (bash -lc) as {user} in the workdir from config.json. Returns combined stdout+stderr and the exit code; the process group is killed after timeout_s seconds (default from config.json). For a job that should keep running, start it detached and log to a file: nohup CMD > LOG 2>&1 &  then read LOG later."
-        )
+        ("bash -lc", "process group")
     };
+    let bash_description = format!(
+        "Run as {user} in the workdir via {shell}. Returns stdout+stderr and exit code. \
+         Timeout kills the {target}. Detach and redirect long jobs to a file."
+    );
     let mut specs = vec![json!({
         "type": "function",
         "name": "bash",
@@ -439,10 +441,10 @@ pub fn tool_specs_for(user: &str, subagents: bool, interactive: bool) -> Vec<Val
             "type": "object",
             "properties": {
                 "command": {"type": "string"},
-                "timeout_s": {"type": "integer", "description": "seconds before the command is killed"},
+                "timeout_s": {"type": "integer", "description": "Seconds; defaults to config.json"},
                 "description": {
                     "type": "string",
-                    "description": "Required: a clear, concise description of what this command does, in active voice and in the person's language. Never use words like 'complex' or 'risk'; just describe what it does. Use plain words, not internal reasoning. Do not echo the command's text, flags or file paths: the person often reads this description without seeing the command. For simple commands (git, npm, standard CLI tools), keep it brief (about 5\u{2013}10 English words, or similarly concise in the person's language): ls \u{2192} 'List files in current directory'; git status \u{2192} 'Show working tree status'; npm install \u{2192} 'Install package dependencies'. For commands harder to parse at a glance (pipes, obscure flags, etc.), add enough context to clarify what they do: find . -name '*.tmp' -delete \u{2192} 'Find and delete temporary files recursively'; git reset --hard origin/main \u{2192} 'Discard all local changes and match remote main'; curl -s url | jq '.data[]' \u{2192} 'Fetch JSON from URL and extract data array elements'."
+                    "description": "Required: a clear, concise description in the user's language. Use plain active voice. Explain effects, not command text, paths, flags or reasoning."
                 }
             },
             "required": ["command", "description"],
@@ -460,23 +462,19 @@ pub fn tool_specs_for(user: &str, subagents: bool, interactive: bool) -> Vec<Val
         specs.push(json!({
             "type": "function",
             "name": "spawn_subagent",
-            "description": if cfg!(windows) {
-                "Delegate self-contained work to subagents and get their final replies back as this tool's result. Each subagent runs in its own fresh context (it cannot see this conversation, so put everything it needs in the task), in the same workdir, with the same provider and settings; it has the shell tool only and cannot spawn subagents of its own. Give one task, or several independent tasks to run in parallel. Use it for work that would flood this context with detail (searching, reading many files, running long checks) when only the conclusion matters here."
-            } else {
-                "Delegate self-contained work to subagents and get their final replies back as this tool's result. Each subagent runs in its own fresh context (it cannot see this conversation, so put everything it needs in the task), in the same workdir, with the same provider and settings; it has bash only and cannot spawn subagents of its own. Give one task, or several independent tasks to run in parallel. Use it for work that would flood this context with detail (searching, reading many files, running long checks) when only the conclusion matters here."
-            },
+            "description": "Delegate one task or independent parallel tasks. Include all context: each child shares the workdir and provider settings, not the chat. Shell only, no nesting. Returns final replies.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "task": {"type": "string", "description": "one self-contained task for a single subagent"},
+                    "task": {"type": "string", "description": "One self-contained task"},
                     "tasks": {
                         "type": "array", "items": {"type": "string"},
-                        "description": "several independent self-contained tasks, run in parallel; results come back numbered in order"
+                        "description": "Independent tasks; replies numbered in order"
                     },
-                    "model": {"type": "string", "description": "model for the subagent(s); omit for the configured subagent model, else this session's model"},
+                    "model": {"type": "string", "description": "Defaults to subagent_model, then session model"},
                     "description": {
                         "type": "string",
-                        "description": "a clear, concise description of what the subagent(s) will do, in the person's language, shown while they run"
+                        "description": "Brief progress label in the user's language"
                     }
                 },
                 "additionalProperties": false
@@ -2001,7 +1999,7 @@ pub struct Agent {
     pub pre_bash_hook: Option<PreBashHook>,
     pub post_bash_hook: Option<PostBashHook>,
     /// Set once the files' snapshot is taken (see ui); no command runs before it.
-    pub tools_gate: Option<Arc<AtomicBool>>,
+    pub tools_gate: Option<crate::snapshots::SnapshotEvent>,
     pub send_override: Option<SendOverride>,
     /// The Copilot SDK adapter subprocess, created on first Copilot send and reused
     /// (providers.Copilot.bridge); closed when switching away from Copilot.
@@ -6094,10 +6092,12 @@ impl Agent {
     }
 
     pub async fn tool_bash(&mut self, args: &Map<String, Value>, k: usize) -> AgentResult<String> {
-        if let Some(gate) = self.tools_gate.clone() {
-            while !gate.load(Ordering::SeqCst) {
-                self.check_cancel()?;
-                tokio::time::sleep(Duration::from_millis(200)).await;
+        if let Some(gate) = &self.tools_gate {
+            let cancel = self.shared.token();
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(AgentError::Cancelled),
+                _ = gate.wait_async() => {}
             }
         }
         let cmd = py_str(args.get("command"));
@@ -7898,7 +7898,7 @@ mod tests {
     use super::*;
     use crate::providers::HttpStatusError;
     use std::collections::VecDeque;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
@@ -8158,6 +8158,24 @@ mod tests {
         assert_eq!(truncate_middle("short", 50, None), "short");
     }
 
+    #[tokio::test]
+    async fn cancelling_a_tool_wait_does_not_open_the_snapshot_gate() {
+        let gate = crate::snapshots::SnapshotEvent::default();
+        let mut agent = Agent::default();
+        agent.tools_gate = Some(gate.clone());
+        let cancel = agent.cancel_token();
+        let args = obj(json!({"command": "echo should-not-run"}));
+        let call = agent.tool_bash(&args, 0);
+        tokio::pin!(call);
+        assert!(futures_util::poll!(&mut call).is_pending());
+        cancel.cancel();
+        assert!(matches!(
+            futures_util::poll!(&mut call),
+            std::task::Poll::Ready(Err(AgentError::Cancelled))
+        ));
+        assert!(!gate.is_set());
+    }
+
     #[test]
     fn tool_specs_name_the_user_and_require_a_description() {
         let specs = tool_specs("root");
@@ -8166,6 +8184,15 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("as root in the workdir"));
+        let description = specs[0]["description"].as_str().unwrap();
+        let (shell, target) = if cfg!(windows) {
+            ("cmd.exe /D /S /C", "process tree")
+        } else {
+            ("bash -lc", "process group")
+        };
+        assert!(description.contains(shell) && description.contains(target));
+        // These schemas are sent on every model request, including tool follow-ups.
+        assert!(serde_json::to_vec(&specs).unwrap().len() < 1800);
         assert_eq!(
             specs[0]["parameters"]["required"],
             json!(["command", "description"])
@@ -10527,29 +10554,38 @@ mod tests {
     async fn subagent_tasks_run_in_parallel_up_to_the_concurrency_limit() {
         let (h, _work) = session("subpar", json!({"subagent_max_concurrent": 2}));
         let mut agent = agent_at(&h);
-        let current = Arc::new(AtomicUsize::new(0));
+        // Pair the four simulated sends. Timing the entire session also measures
+        // filesystem and process startup costs, which can exceed the fake work.
+        let arrivals = Mutex::new(0usize);
+        let paired = std::sync::Condvar::new();
+        let cur = AtomicUsize::new(0);
         let peak = Arc::new(AtomicUsize::new(0));
-        let (cur, pk) = (current.clone(), peak.clone());
+        let pk = peak.clone();
         agent.send_override = Some(Arc::new(move |agent, _token, _kind| {
             let now = cur.fetch_add(1, Ordering::SeqCst) + 1;
             pk.fetch_max(now, Ordering::SeqCst);
-            std::thread::sleep(Duration::from_millis(80));
+            let mut count = arrivals.lock().unwrap();
+            *count += 1;
+            let target = count.next_multiple_of(2);
+            paired.notify_all();
+            let (count, _) = paired
+                .wait_timeout_while(count, Duration::from_secs(5), |n| *n < target)
+                .unwrap();
+            let overlapped = *count >= target;
+            drop(count);
             cur.fetch_sub(1, Ordering::SeqCst);
+            if !overlapped {
+                return Ok(say("timed out waiting for a concurrent subagent"));
+            }
             let task = agent.items[0]["content"][0]["text"].as_str().unwrap_or("");
             Ok(say(&format!("done: {task}")))
         }));
         agent.start().unwrap();
-        let t1 = Instant::now();
         let out = agent
             .tool_spawn_subagent(&obj(json!({"tasks": ["a", "b", "c", "d"]})))
             .await
             .unwrap();
         assert_eq!(peak.load(Ordering::SeqCst), 2, "concurrency limit");
-        assert!(
-            t1.elapsed() < Duration::from_millis(300),
-            "four 80ms tasks at concurrency 2 should beat sequential: {:?}",
-            t1.elapsed()
-        );
         for (i, task) in ["a", "b", "c", "d"].iter().enumerate() {
             assert!(out.contains(&format!("## Subagent {}", i + 1)), "{out}");
             assert!(out.contains(&format!("done: {task}")), "{out}");

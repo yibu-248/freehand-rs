@@ -179,8 +179,7 @@ struct ConversationState {
     not_sent: bool, // the turn ended before the prompt was recorded
     tool: Option<String>,
     output: String,
-    context_window: Option<i64>,
-    reasoning_efforts: Option<Vec<String>>,
+    catalog: ModelCatalog,
     usage_before: UsageTotals,
 }
 
@@ -246,8 +245,7 @@ impl Conversation {
                 not_sent: false,
                 tool: None,
                 output: String::new(),
-                context_window: None,
-                reasoning_efforts: None,
+                catalog: ModelCatalog::default(),
                 usage_before: UsageTotals::default(),
             }),
             cancel_done: Mutex::new(true),
@@ -293,16 +291,36 @@ impl Conversation {
         }
     }
 
-    fn set_model_capabilities(&self, window: Option<i64>, efforts: Option<Vec<String>>) {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.context_window = window.filter(|value| *value > 0);
-        state.reasoning_efforts = efforts;
+    fn refresh_models(&self) -> Map<String, Value> {
+        // Discovery can block on a provider. Never hold the conversation lock during it.
+        let catalog = models_for(&self.ctl.agent_cfg());
+        let response = catalog.response.clone();
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).catalog = catalog;
+        response
+    }
+
+    fn models_if_current(&self, selected: &str) -> Option<Map<String, Value>> {
+        // Reapplying the model also writes settings and may reset a user's effort.
+        let current = self
+            .ctl
+            .agent_cfg()
+            .get("model")?
+            .as_str()
+            .and_then(base_model_id)?;
+        if current != selected {
+            return None;
+        }
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let response = &state.catalog.response;
+        (response.get("models")?.get("currentModelId")?.as_str()? == selected)
+            .then(|| response.clone())
     }
 
     fn supports_reasoning_effort(&self, effort: &str) -> bool {
         self.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .catalog
             .reasoning_efforts
             .as_ref()
             .is_none_or(|efforts| efforts.iter().any(|value| value == effort))
@@ -318,6 +336,7 @@ impl Conversation {
             .state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .catalog
             .context_window;
         let Some(size) = size.filter(|value| *value > 0) else {
             return;
@@ -908,10 +927,18 @@ fn effort_option(
     }))
 }
 
+/// Keep the public picker response and its private capabilities together per session.
+#[derive(Default)]
+struct ModelCatalog {
+    response: Map<String, Value>,
+    context_window: Option<i64>,
+    reasoning_efforts: Option<Vec<String>>,
+}
+
 /// Discover selectable models from this session's configured provider, like ACP clients expect.
 /// A broken or unavailable models endpoint must not prevent the configured model from appearing
 /// or stop a session from opening.
-fn models_for(config: &Map<String, Value>) -> Map<String, Value> {
+fn models_for(config: &Map<String, Value>) -> ModelCatalog {
     let current = config
         .get("model")
         .and_then(Value::as_str)
@@ -1027,12 +1054,11 @@ fn models_for(config: &Map<String, Value>) -> Map<String, Value> {
             config_options.push(effort);
         }
     }
-    obj(json!({
-        "models": models,
-        "configOptions": config_options,
-        "contextWindow": current_window,
-        "reasoningEfforts": current_efforts,
-    }))
+    ModelCatalog {
+        response: obj(json!({"models": models, "configOptions": config_options})),
+        context_window: current_window,
+        reasoning_efforts: current_efforts,
+    }
 }
 
 fn canonicalize_path(path: &Path) -> PathBuf {
@@ -1295,40 +1321,28 @@ impl Server {
                     .into());
                 }
             }
-            // Explicit ACP clients may supply a model that the optional discovery endpoint omits.
-            let value = selected_model
-                .map(|model| json!(model))
-                .or_else(|| selected_effort.map(|effort| json!(effort)))
-                .ok_or_else(|| RpcError::new(-32602, "A valid configuration value is required."))?;
-            conv.ctl
-                .configure(setting, value)
-                .map_err(|exc| RpcError::new(-32000, exc.message))?;
-            let result = models_for(&conv.ctl.agent_cfg());
-            if setting == "model" {
-                conv.set_model_capabilities(
-                    result.get("contextWindow").and_then(Value::as_i64),
-                    result
-                        .get("reasoningEfforts")
-                        .and_then(Value::as_array)
-                        .map(|values| {
-                            values
-                                .iter()
-                                .filter_map(Value::as_str)
-                                .map(str::to_string)
-                                .collect()
-                        }),
-                );
-            }
+            let cached = selected_model
+                .as_deref()
+                .and_then(|id| conv.models_if_current(id));
+            let result = if let Some(response) = cached {
+                response
+            } else {
+                // Explicit ACP clients may supply a model the optional discovery endpoint omits.
+                let value = selected_model.or(selected_effort).ok_or_else(|| {
+                    RpcError::new(-32602, "A valid configuration value is required.")
+                })?;
+                conv.ctl
+                    .configure(setting, Value::String(value))
+                    .map_err(|exc| RpcError::new(-32000, exc.message))?;
+                conv.refresh_models()
+            };
             if let Some(options) = result.get("configOptions") {
                 conv.update(obj(json!({
                     "sessionUpdate": "config_option_update",
                     "configOptions": options,
                 })));
             }
-            return Ok(obj(json!({
-                "models": result.get("models"),
-                "configOptions": result.get("configOptions"),
-            })));
+            return Ok(result);
         }
         if method != "session/prompt" && method != "session/cancel" {
             return Err(RpcError::new(-32601, "Method not found").into());
@@ -1571,20 +1585,7 @@ impl Server {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let catalog = models_for(&conv.ctl.agent_cfg());
-        conv.set_model_capabilities(
-            catalog.get("contextWindow").and_then(Value::as_i64),
-            catalog
-                .get("reasoningEfforts")
-                .and_then(Value::as_array)
-                .map(|values| {
-                    values
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_string)
-                        .collect()
-                }),
-        );
+        let mut result = conv.refresh_models();
         self.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1593,10 +1594,6 @@ impl Server {
         if load {
             conv.publish_usage();
         }
-        let mut result = obj(json!({
-            "models": catalog.get("models"),
-            "configOptions": catalog.get("configOptions"),
-        }));
         if !load {
             result.insert("sessionId".into(), json!(sid));
         }
@@ -2865,6 +2862,20 @@ mod tests {
             .iter()
             .any(|option| option["value"] == json!("medium")));
 
+        let requests = || srv.model_requests.load(Ordering::SeqCst);
+        assert_eq!(requests(), 1);
+        let same = peer.request(
+            "session/set_model",
+            json!({"sessionId": sid, "modelId": "fixture/current[low]"}),
+        );
+        assert_eq!(same["models"], expected_models);
+        assert_eq!(same["configOptions"], created["configOptions"]);
+        assert_eq!(
+            peer.updates("config_option_update").last().unwrap()["configOptions"],
+            created["configOptions"]
+        );
+        assert_eq!(requests(), 1);
+
         let reply = peer.complete(&sid, "original model");
         assert_eq!(reply["result"]["stopReason"], json!("end_turn"));
         assert_eq!(
@@ -2886,6 +2897,7 @@ mod tests {
             json!({"sessionId": sid, "modelId": "fixture/two[low]"}),
         );
         assert_eq!(changed["models"]["currentModelId"], json!("fixture/two"));
+        assert_eq!(requests(), 2);
         let updates = peer.updates("config_option_update");
         assert_eq!(
             updates.last().unwrap()["configOptions"][0]["currentValue"],
@@ -2898,6 +2910,7 @@ mod tests {
             json!({"sessionId": sid, "configId": "model", "value": "fixture/one[high]"}),
         );
         assert_eq!(changed["models"]["currentModelId"], json!("fixture/one"));
+        assert_eq!(requests(), 3);
         assert_eq!(
             peer.updates("config_option_update").last().unwrap()["configOptions"][0]
                 ["currentValue"],
@@ -2912,6 +2925,13 @@ mod tests {
             json!({"sessionId": sid, "configId": "thinkingEffort", "value": "medium"}),
         );
         assert_eq!(effort["configOptions"][1]["currentValue"], json!("medium"));
+        let before = requests();
+        let same = peer.request(
+            "session/set_config_option",
+            json!({"sessionId": sid, "configId": "model", "value": "fixture/one[high]"}),
+        );
+        assert_eq!(same, effort);
+        assert_eq!(requests(), before);
         assert_eq!(
             peer.complete(&sid, "configured effort")["result"]["stopReason"],
             json!("end_turn")
@@ -2948,6 +2968,11 @@ mod tests {
         assert_eq!(error["error"]["code"], json!(-32602));
         let conv = peer.server.state.lock().unwrap().sessions[&sid].clone();
         conv.state.lock().unwrap().active = true;
+        let same = peer.attempt(
+            "session/set_model",
+            json!({"sessionId": sid, "modelId": "fixture/one"}),
+        );
+        assert_eq!(same["error"]["code"], json!(-32000));
         let error = peer.attempt(
             "session/set_model",
             json!({"sessionId": sid, "modelId": "fixture/two"}),
@@ -2984,6 +3009,7 @@ mod tests {
 
         let mut resumed = Peer::new();
         resumed.initialize();
+        let before_load = requests();
         let loaded = resumed.request(
             "session/load",
             json!({"sessionId": sid, "cwd": root.to_string_lossy(), "mcpServers": []}),
@@ -3000,7 +3026,7 @@ mod tests {
             srv.requests.lock().unwrap().last().unwrap()["model"],
             json!("fixture/one")
         );
-        assert!(srv.model_requests.load(Ordering::SeqCst) >= 5);
+        assert_eq!(requests(), before_load + 1);
 
         srv.model_status.store(503, Ordering::SeqCst);
         let mut offline = Peer::new();
