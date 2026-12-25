@@ -334,35 +334,37 @@ being falsely marked as synchronized. The official source pin in
 `scripts/upstream-sources.json` therefore remains `e8dfbed` until the remaining
 portable behavior is reviewed and integrated.
 
-### Fresh checks in the 2026-12-25 review
+### Windows validation on 2026-12-25
 
-- At the Rust merge checkpoint, the integration branch was clean and matched
-  `origin/integration/windows-acp`; the follow-up port is recorded below.
-- `upstream/main` merged through `2fbec8d`; overlapping files were resolved
-  feature-by-feature and the result was pushed to `origin/integration/windows-acp`.
-- Upstream monitor offline tests: **3 passed**.
-- `rustfmt --edition 2021 --check` on all downstream Rust files: **passed**.
-- Git whitespace check: **passed**.
+The integration branch merged Rust upstream `2fbec8d` in `b1e1a49` and ported
+the resume and shared-skill changes in `7726683`. The initial MSVC host build
+was blocked by missing `link.exe`. Using the Windows GNU host toolchain with
+LLVM-MinGW allowed compilation to proceed. `bfbea33` fixed the borrow in
+`src/control.rs` by owning the provider name before `agent.switch_api`.
 
-### Checks deliberately not claimed as passed
+Results for the source at `bfbea33`:
 
-A fresh Rust ACP compile/test run was attempted after the merge and official
-ports, but the machine did not have a usable host linker:
+- `cargo test --bin freehand --no-run` linked successfully. The full binary
+  test run **failed: 611 passed, 47 failed, 0 ignored**. All 12 `acp::tests`
+  passed within that run. Failures included Copilot adapter, Git, shell,
+  process timeout, path and skill-discovery cases. Their causes have not all
+  been isolated; the full suite is not green.
+- The focused `control::tests` run passed **10/10**. The formatting check on
+  `src/control.rs` and `git diff --check` passed. The earlier upstream monitor
+  check passed **3/3** offline.
+- `cargo build --release --bin freehand` succeeded. The release executable
+  reported `freehand 0.1.6` and listed `acp` in `--help`.
+- The release executable passed a stdio smoke test with a temporary
+  `FREEHAND_HOME`: ACP v1 `initialize` and `session/new` succeeded. A single
+  loopback `GET /v1/models` returned a synthetic catalog. The model list and
+  selector agreed on the current model and three visible, distinct entries;
+  `thinkingEffort` was present. The process exited with code 0. No prompt was
+  sent and no live provider was tested.
 
-- the old Rust 1.75 toolchain could not read `Cargo.lock` v4 and the current
-  dependencies require a newer Rust version;
-- Rust 1.100 and the Windows GNU target were available, but build scripts for
-  the host target required MSVC `link.exe`, which is not installed here;
-- pointing the MSVC build-script linker at the available MinGW Clang is not a
-  valid substitute: it receives MSVC `/NOLOGO` flags and `.lib` inputs.
-
-The source still passes `cargo fmt --all -- --check`, Git whitespace checking,
-and the three offline upstream-monitor tests.
-
-This is a local compiler-toolchain limitation, not a source failure discovered
-by this review. Historical repository records in `MAINTAINING.md` still include
-a focused Windows x64 GNU ACP result of **11/11**; this review does not claim to
-have rerun that suite.
+**Deployment deferred:** active sessions were using the CB entry. It was not
+replaced. Both executables report the same version but have different SHA-256
+digests. The smoke result applies to the release artifact, not to the installed
+entry. Recheck active processes and artifact identity before installation.
 
 ### Local-only state that Git will not preserve
 
