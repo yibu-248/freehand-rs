@@ -346,13 +346,18 @@ portable behavior is reviewed and integrated.
 
 ### Checks deliberately not claimed as passed
 
-A fresh Rust ACP test run was attempted, but the machine did not have a usable
-host linker:
+A fresh Rust ACP compile/test run was attempted after the merge and official
+ports, but the machine did not have a usable host linker:
 
 - the old Rust 1.75 toolchain could not read `Cargo.lock` v4 and the current
   dependencies require a newer Rust version;
 - Rust 1.100 and the Windows GNU target were available, but build scripts for
-  the host target required MSVC `link.exe`, which is not installed here.
+  the host target required MSVC `link.exe`, which is not installed here;
+- pointing the MSVC build-script linker at the available MinGW Clang is not a
+  valid substitute: it receives MSVC `/NOLOGO` flags and `.lib` inputs.
+
+The source still passes `cargo fmt --all -- --check`, Git whitespace checking,
+and the three offline upstream-monitor tests.
 
 This is a local compiler-toolchain limitation, not a source failure discovered
 by this review. Historical repository records in `MAINTAINING.md` still include
